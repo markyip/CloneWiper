@@ -53,6 +53,10 @@ CloneWiper is a high-performance, modern duplicate file detection tool built wit
   - **Keep Best**: Keeps the highest resolution image (exact width × height); if multiple match, keeps the largest file size; marks sidecars and non-image files in the group for deletion
   - **Keep Smallest**: Keeps the highest resolution image; if multiple match, keeps the smallest file size
   - **Keep RAW**: Prefers RAW files over JPEG when both exist in the same group
+- **Review Memory**: **Not duplicates** hides one group and **Skip page** hides every undecided group on the page
+  - Hidden sets stay hidden on later scans, even when some of their files are gone; a set with a new file returns with that file labelled **New**
+  - Undo from the message or with Ctrl+Z; Alt+Left / Alt+Right change page
+- **Look-alike Check**: similar-photo matches are confirmed on colour and layout before they are shown
 - **Quick Actions**: Delete Selected, Clear Selection (with scope: Current Page or All Pages)
   - Footer quick-action bar scrolls horizontally on narrow windows and stays hidden during scans
   - Selected quick-selection strategy remains highlighted after use

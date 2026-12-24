@@ -71,97 +71,14 @@ if exist "dist" (
         exit /b 1
     )
 )
-if exist "CloneWiper.spec" del /q "CloneWiper.spec" 2>NUL
-
 echo.
-echo Building executable (optimized for size)...
+echo Building executable from CloneWiper.spec...
 echo This may take several minutes...
 echo.
 REM Do not add --exclude-module=distutils: PyInstaller hook-distutils conflicts with ExcludedModule on Python 3.12+.
+REM The spec file drops unused Qt SQL, QML, and ONNX GPU plugins.
 
-pyinstaller --onefile ^
-    --windowed ^
-    --name=CloneWiper ^
-    %ICON_ARG% ^
-    --add-data "core;core" ^
-    --add-data "icons\favicon.ico;icons" ^
-    --hidden-import=PySide6.QtCore ^
-    --hidden-import=PySide6.QtGui ^
-    --hidden-import=PySide6.QtWidgets ^
-    --hidden-import=PIL ^
-    --hidden-import=PIL.Image ^
-    --hidden-import=imagehash ^
-    --hidden-import=numpy ^
-    --hidden-import=rawpy ^
-    --hidden-import=send2trash ^
-    --hidden-import=mutagen ^
-    --hidden-import=mutagen.mp3 ^
-    --hidden-import=mutagen.flac ^
-    --hidden-import=mutagen.mp4 ^
-    --hidden-import=mutagen.oggvorbis ^
-    --hidden-import=mutagen.oggopus ^
-    --hidden-import=fitz ^
-    --hidden-import=pypdfium2 ^
-    --hidden-import=cv2 ^
-    --hidden-import=cv2.cuda ^
-    --hidden-import=numpy ^
-    --collect-binaries=PySide6 ^
-    --collect-data=PySide6 ^
-    --collect-data=PIL ^
-    --collect-all=fitz ^
-    --collect-all=mutagen ^
-    --collect-all=cv2 ^
-    --exclude-module=PySide6.scripts.deploy_lib ^
-    --exclude-module=PySide6.QtBluetooth ^
-    --exclude-module=PySide6.QtDBus ^
-    --exclude-module=PySide6.QtDesigner ^
-    --exclude-module=PySide6.QtHelp ^
-    --exclude-module=PySide6.QtLocation ^
-    --exclude-module=PySide6.QtMultimedia ^
-    --exclude-module=PySide6.QtMultimediaWidgets ^
-    --exclude-module=PySide6.QtNfc ^
-    --exclude-module=PySide6.QtOpenGL ^
-    --exclude-module=PySide6.QtPositioning ^
-    --exclude-module=PySide6.QtQml ^
-    --exclude-module=PySide6.QtQuick ^
-    --exclude-module=PySide6.QtQuickWidgets ^
-    --exclude-module=PySide6.QtRemoteObjects ^
-    --exclude-module=PySide6.QtSensors ^
-    --exclude-module=PySide6.QtSerialPort ^
-    --exclude-module=PySide6.QtSql ^
-    --exclude-module=PySide6.QtSvg ^
-    --exclude-module=PySide6.QtTest ^
-    --exclude-module=PySide6.QtWebChannel ^
-    --exclude-module=PySide6.QtWebEngine ^
-    --exclude-module=PySide6.QtWebEngineCore ^
-    --exclude-module=PySide6.QtWebEngineWidgets ^
-    --exclude-module=PySide6.QtWebSockets ^
-    --exclude-module=PySide6.QtXml ^
-    --exclude-module=PySide6.QtXmlPatterns ^
-    --exclude-module=torch ^
-    --exclude-module=torchvision ^
-    --exclude-module=torchaudio ^
-    --exclude-module=tensorboard ^
-    --exclude-module=matplotlib ^
-    --exclude-module=jupyter ^
-    --exclude-module=notebook ^
-    --exclude-module=IPython ^
-    --exclude-module=opencv ^
-    --exclude-module=scipy ^
-    --exclude-module=pandas ^
-    --exclude-module=sklearn ^
-    --exclude-module=skimage ^
-    --exclude-module=tkinter ^
-    --exclude-module=unittest ^
-    --exclude-module=test ^
-    --exclude-module=setuptools ^
-    --exclude-module=pkg_resources ^
-    --exclude-module=email ^
-    --exclude-module=http ^
-    --exclude-module=urllib3 ^
-    --exclude-module=requests ^
-    --noconfirm ^
-    main.py
+pyinstaller --noconfirm CloneWiper.spec
 
 if errorlevel 1 (
     echo.
@@ -179,7 +96,6 @@ echo Executable location: dist\CloneWiper.exe
 echo.
 echo Cleaning build directory (not needed after build)...
 if exist "build" rmdir /s /q "build"
-if exist "CloneWiper.spec" del /q "CloneWiper.spec"
 echo.
 echo Note: If the file is still large, consider:
 echo   - Using UPX compression (if available)

@@ -37,6 +37,7 @@ from typing import Dict, List, Set, Optional, Callable, Tuple, TYPE_CHECKING
 if TYPE_CHECKING:
     import numpy as np
 import sys
+import math
 import re
 
 logger = logging.getLogger(__name__)
@@ -93,16 +94,24 @@ try:
 except ImportError:
     ONNXRUNTIME_AVAILABLE = False
 
-# Small pretrained MobileNetV2 classifier (ImageNet) from the official ONNX Model Zoo.
-# Its output vector is used as a semantic embedding for similarity verification: two
-# images that a CNN "sees" the same way are far less likely to be a coincidental
-# false positive than two images that merely share a perceptual hash or ORB keypoints.
-EMBEDDING_MODEL_URL = "https://github.com/onnx/models/raw/main/validated/vision/classification/mobilenet/model/mobilenetv2-7.onnx"
-EMBEDDING_MODEL_FILENAME = "mobilenetv2-7.onnx"
-EMBEDDING_MODEL_APPROX_SIZE_MB = 14
-EMBEDDING_INPUT_SIZE = 224
-EMBEDDING_SIMILARITY_THRESHOLD = 0.85
-EMBEDDING_COLOR_SIMILARITY_THRESHOLD = 0.90  # worst-grid-cell color match; guards the classifier's color-invariance blind spot
+# SSCD ResNet50 (sscd_disc_mixup), the copy-detection model recommended by Meta.
+# It replaces the ImageNet classifier: the descriptor is trained to match copies
+# (resize, JPEG, mild crops) and to stay apart for unrelated images.
+# Square 320 input is the GPU-friendly preprocessing from the SSCD README.
+# Thresholds were checked on synthetic copies, a crop, a recolor, and an unrelated image.
+EMBEDDING_MODEL_URL = "https://huggingface.co/nutszebra/sscd_onnx/resolve/main/sscd_disc_mixup.onnx"
+EMBEDDING_MODEL_FILENAME = "sscd_disc_mixup.onnx"
+EMBEDDING_MODEL_SHA256 = "e65e2a5b9a5e44a0b0f011bddaa6f28621021f6120ca7ce8b526c19f2f6156f8"
+EMBEDDING_MODEL_APPROX_SIZE_MB = 98
+EMBEDDING_INPUT_SIZE = 320
+EMBEDDING_SIMILARITY_THRESHOLD = 0.70
+EMBEDDING_COLOR_SIMILARITY_THRESHOLD = 0.68  # rejects a recolored lookalike; a mild crop still passes
+# Final look-alike check for perceptual matches, on 64x64 miniatures. Measured:
+# JPEG q30, 1/6 size, +8% brightness and a 1% photo crop stay under 0.05 per
+# region; other pages of text correlate below 0.86 and copies above 0.93.
+VISUAL_REGION_TOLERANCE = 0.07
+VISUAL_MIN_CORRELATION = 0.90
+VISUAL_ASPECT_TOLERANCE = 0.05
 EMBEDDING_MEAN = (0.485, 0.456, 0.406)
 EMBEDDING_STD = (0.229, 0.224, 0.225)
 
@@ -134,7 +143,13 @@ def is_embedding_model_downloaded() -> bool:
     """Check whether the embedding model is already cached locally (and not truncated)."""
     path = get_embedding_model_path()
     try:
-        return os.path.exists(path) and os.path.getsize(path) > 1_000_000
+        if not os.path.exists(path) or os.path.getsize(path) < 80_000_000:
+            return False
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest() == EMBEDDING_MODEL_SHA256
     except Exception:
         return False
 
@@ -162,8 +177,16 @@ def download_embedding_model(progress_callback: Optional[Callable[[float], None]
         # Validate before committing: a corrupt/partial download should not silently
         # become "the model is ready".
         try:
+            digest = hashlib.sha256()
+            with open(tmp_dest, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != EMBEDDING_MODEL_SHA256:
+                logger.warning("Downloaded embedding model failed the checksum")
+                os.remove(tmp_dest)
+                return False
             import onnxruntime as ort
-            ort.InferenceSession(tmp_dest, providers=['CPUExecutionProvider'])
+            ort.InferenceSession(tmp_dest, providers=["CPUExecutionProvider"])
         except Exception as e:
             logger.warning(f"Downloaded embedding model failed validation: {e}")
             os.remove(tmp_dest)
@@ -232,36 +255,110 @@ class UnionFind:
         return dict(result)
 
 
-def iter_capped_pairs(items: List, max_pair_items: int = 256, window: int = 64, key=None):
-    """Yield candidate pairs, capping work on large inputs.
+def hash_to_int(text: Optional[str]) -> Optional[int]:
+    """Hex hash as an integer, so distances are plain bit counts."""
+    try:
+        value = int(text, 16) if text else None
+        return value if value is None or value < 1 << 64 else None
+    except (TypeError, ValueError):
+        return None
 
-    Small inputs yield every pair. Large inputs are not Hamming-sorted, so pairing
-    only lexicographic neighbors drops true near-duplicates that landed in the same
-    bucket. Each item is instead compared with `window` partners spread across the
-    bucket.
+
+def hamming(a: int, b: int) -> int:
+    return bin(a ^ b).count("1")
+
+
+# Eight interleaved bands that split 64 bits. Two hashes at most 7 bits apart
+# always agree on at least one whole band, so bucketing never loses a true match.
+_BAND_MASKS = tuple(sum(1 << (band + 8 * step) for step in range(8)) for band in range(8))
+
+
+def _count_bits(values: 'np.ndarray') -> 'np.ndarray':
+    """Set bits in each uint64."""
+    import numpy as np
+    if hasattr(np, "bitwise_count"):
+        return np.bitwise_count(values)
+    u = np.uint64
+    values = values - ((values >> u(1)) & u(0x5555555555555555))
+    values = (values & u(0x3333333333333333)) + ((values >> u(2)) & u(0x3333333333333333))
+    values = (values + (values >> u(4))) & u(0x0F0F0F0F0F0F0F0F)
+    with np.errstate(over="ignore"):
+        return (values * u(0x0101010101010101)) >> u(56)
+
+
+def candidate_hash_pairs(hashes: Dict[str, int], max_distance: int, stop: Callable[[], bool] = lambda: False):
+    """Yield each pair of keys whose 64-bit hashes differ by at most max_distance bits.
+
+    Every pair inside a bucket is compared, however large the library is. Earlier
+    versions sampled big buckets and missed real copies in them.
     """
-    del key  # Kept for callers; hex order is not a similarity order.
-    item_count = len(items)
-    if item_count <= 1:
+    import numpy as np
+    keys = list(hashes)
+    if len(keys) < 2:
         return
-    if item_count <= max_pair_items:
-        for i, item1 in enumerate(items):
-            for item2 in items[i + 1:]:
-                yield item1, item2
-        return
+    values = np.array([hashes[key] for key in keys], dtype=np.uint64)
+    order_all = np.arange(len(keys))
+    bands = _BAND_MASKS if len(keys) > 2000 else (0,)  # Small sets compare everything.
+    for band, mask in enumerate(bands):
+        masked = values & np.uint64(mask)
+        order = order_all[np.argsort(masked, kind="stable")]
+        edges = np.flatnonzero(np.diff(masked[order])) + 1
+        for bucket in np.split(order, edges):
+            if len(bucket) < 2:
+                continue
+            members = values[bucket]
+            for start in range(0, len(bucket) - 1, 512):
+                if stop():
+                    return
+                rows = members[start:start + 512]
+                differing = rows[:, None] ^ members[None, start:]
+                near = np.triu(_count_bits(differing) <= max_distance, k=1)
+                for row, column in zip(*np.nonzero(near)):
+                    difference = int(differing[row, column])
+                    # Report a pair only in the first band that both hashes share.
+                    if any(not difference & earlier for earlier in bands[:band]):
+                        continue
+                    yield keys[bucket[start + row]], keys[bucket[start + column]]
 
-    stride = max(1, item_count // window)
-    seen = set()
-    for i in range(item_count):
-        for step in range(1, window + 1):
-            j = (i + step * stride) % item_count
-            if j == i:
-                continue
-            pair_id = (i, j) if i < j else (j, i)
-            if pair_id in seen:
-                continue
-            seen.add(pair_id)
-            yield items[pair_id[0]], items[pair_id[1]]
+
+def star_clusters(members: List[str], linked: Callable[[str, str], bool]) -> List[List[str]]:
+    """Split members into clusters where every item matches the cluster's first item.
+
+    Plain union-find chains A~B~C into one group even when A and C differ. Here
+    each member must match the group's reference, and whatever does not match
+    gets its own chance to form a group instead of being dropped.
+    """
+    clusters = []
+    remaining = list(members)
+    while remaining:
+        reference, rest = remaining[0], remaining[1:]
+        cluster, remaining = [reference], []
+        for item in rest:
+            (cluster if linked(reference, item) else remaining).append(item)
+        clusters.append(cluster)
+    return clusters
+
+
+def merge_overlapping_groups(*sources: Dict[str, List[str]]) -> Dict[str, List[str]]:
+    """Combine groups that share a file, so no file is listed in two groups."""
+    merged: Dict[str, List[str]] = {}
+    owner: Dict[str, str] = {}
+    for groups in sources:
+        for group_id, files in groups.items():
+            files = list(dict.fromkeys(files))
+            hits = list(dict.fromkeys(owner[path] for path in files if path in owner))
+            target = hits[0] if hits else group_id
+            if not hits:
+                while target in merged:
+                    target += "_"
+            combined = list(merged.get(target, []))
+            for other in hits[1:]:
+                combined.extend(merged.pop(other))
+            combined = list(dict.fromkeys(combined + files))
+            merged[target] = combined
+            for path in combined:
+                owner[path] = target
+    return {group_id: files for group_id, files in merged.items() if len(files) > 1}
 
 
 class ScanEngine:
@@ -392,7 +489,12 @@ class ScanEngine:
         #   Example: If hash1 = "a1b2c3d4" and hash2 = "a1b2c3d5", they differ by 1 bit (distance = 1)
         self.hamming_threshold = 4  # Hamming distance threshold (set to 4 for stricter matching)
         self.min_agreement = 3  # Minimum algorithms that must agree (default: 3 out of 4)
-        self.hash_image_size = 512  # Image size for hash calculation (increased to 512 for better accuracy)
+        # Perceptual hashes only use a 256px edge. Decoding any larger is discarded
+        # by the hash functions, so the loader stops at this size.
+        self.hash_image_size = 256
+        self._file_stat_cache: Dict[str, Tuple[int, float]] = {}
+        self._image_dimension_cache: Dict[str, Tuple[float, int, int]] = {}
+        self._file_stat_lock = threading.Lock()
         
         self.use_opencv_verification = False  # Use OpenCV for final verification (False/None, 'ssim', 'orb', 'sift')
         self.opencv_verification_method = None  # 'ssim', 'orb', or 'sift' (None = disabled)
@@ -416,9 +518,15 @@ class ScanEngine:
         self.embedding_color_similarity_threshold = EMBEDDING_COLOR_SIMILARITY_THRESHOLD
         self._embedding_session = None  # Lazily-loaded onnxruntime.InferenceSession
         self._embedding_session_failed = False  # Sticky flag to avoid retrying a broken session every pair
-        self._embedding_cache: 'OrderedDict[str, object]' = OrderedDict()  # file_path -> normalized embedding vector
-        self._embedding_cache_max_size = 500
+        self._embedding_provider = ""
+        self._embedding_cache: 'OrderedDict[str, object]' = OrderedDict()  # file_path -> (embedding, color signature)
+        self._embedding_cache_max_size = 20000
         self._embedding_cache_lock = threading.Lock()
+        self._embedding_infer_lock = threading.Lock()
+
+        # Small colour miniatures that confirm perceptual-hash matches
+        self._visual_cache = {}
+        self._visual_cache_lock = threading.Lock()
 
         # Persistent cache DB
         self._phash_db = None
@@ -867,19 +975,6 @@ class ScanEngine:
                 (p, str(algo), int(size), int(mtime_ns)),
             ).fetchone()
             
-            # If not found, try legacy algorithm names for backward compatibility
-            if not row:
-                legacy_algo = None
-                if algo == "single_hash":
-                    legacy_algo = "average_hash"
-                elif algo == "video_single_hash":
-                    legacy_algo = "video_average_hash"
-                
-                if legacy_algo:
-                    row = conn.execute(
-                        "SELECT hash FROM phash_cache WHERE path=? AND algo=? AND size=? AND mtime_ns=?",
-                        (p, legacy_algo, int(size), int(mtime_ns)),
-                    ).fetchone()
         except Exception as e:
             # Log cache query errors for debugging (only in debug mode)
             if hasattr(self, '_debug_mode') and self._debug_mode:
@@ -888,8 +983,17 @@ class ScanEngine:
         if not row:
             return None
         try:
-            h0 = row[0]
-            return str(h0)
+            value = str(row[0])
+            # Earlier versions could store a single hash under a multi-hash name (or the
+            # reverse). Such a row skips the four-way vote, so calculate it again.
+            parts = value.count('_') + 1
+            if algo == "single_hash" and parts != 1:
+                return None
+            if algo == "multi_hash" and parts != 4:
+                return None
+            if algo == "video_multi_hash" and parts % 4:
+                return None
+            return value
         except Exception as e:
             # Log cache result parsing errors for debugging
             if hasattr(self, '_debug_mode') and self._debug_mode:
@@ -951,6 +1055,19 @@ class ScanEngine:
         return os.path.splitext(file_path.lower())[1] in self.RAW_EXTENSIONS
 
     def _get_image_pixel_dimensions(self, file_path: str) -> Tuple[int, int]:
+        """Return display-oriented (width, height), reusing a previous read of this file."""
+        stat_record = self.cached_file_stat(file_path)
+        stamp = stat_record[1] if stat_record else None
+        with self._file_stat_lock:
+            cached = self._image_dimension_cache.get(file_path)
+        if cached is not None and cached[0] == stamp:
+            return cached[1], cached[2]
+        width, height = self._read_image_pixel_dimensions(file_path)
+        with self._file_stat_lock:
+            self._image_dimension_cache[file_path] = (stamp, width, height)
+        return width, height
+
+    def _read_image_pixel_dimensions(self, file_path: str) -> Tuple[int, int]:
         """Return display-oriented (width, height), matching thumbnail metadata where possible."""
         if self.is_raw_image_file(file_path):
             try:
@@ -964,12 +1081,18 @@ class ScanEngine:
             return 0, 0
 
         try:
-            from PIL import ImageOps
             with Image.open(file_path) as im:
-                im = ImageOps.exif_transpose(im)
-                w, h = im.size
-                if w > 0 and h > 0:
-                    return int(w), int(h)
+                width, height = im.size
+                orientation = 1
+                try:
+                    orientation = int(im.getexif().get(0x0112, 1) or 1)
+                except Exception:
+                    orientation = 1
+                # Orientations 5–8 swap the axes. Reading the tag avoids decoding the pixels.
+                if orientation in (5, 6, 7, 8):
+                    width, height = height, width
+                if width > 0 and height > 0:
+                    return int(width), int(height)
         except Exception:
             pass
         return 0, 0
@@ -979,9 +1102,10 @@ class ScanEngine:
         details: List[dict] = []
         for fp in img_files:
             try:
-                st = os.stat(fp)
-                size_bytes = int(getattr(st, "st_size", 0) or 0)
-                mtime = float(getattr(st, "st_mtime", 0.0) or 0.0)
+                stat_record = self.cached_file_stat(fp)
+                if stat_record is None:
+                    continue
+                size_bytes, mtime = stat_record[0], stat_record[1]
                 w, h = self._get_image_pixel_dimensions(fp)
                 details.append({
                     "path": fp,
@@ -1025,6 +1149,68 @@ class ScanEngine:
         ext = os.path.splitext(file_path.lower())[1]
         return ext in self.SUPPORTED_EXTENSIONS
     
+    def _downsample_for_hash(self, img: Image.Image) -> None:
+        """Decode at the hash edge so four algorithms share one reduced image."""
+        try:
+            edge = self.hash_image_size
+            width, height = img.size
+            if width > edge or height > edge:
+                img.thumbnail((edge, edge), Image.Resampling.BILINEAR)
+            else:
+                img.load()
+        except Exception as resize_error:
+            logger.debug("DEBUG: Hash downsample failed, using original: %s", resize_error)
+            try:
+                img.load()
+            except Exception:
+                pass
+
+    def cached_file_stat(self, file_path: str) -> Optional[Tuple[int, float, float]]:
+        """Return (size, modified time, created time), reading the disk only on the first request."""
+        with self._file_stat_lock:
+            cached = self._file_stat_cache.get(file_path)
+        if cached is not None:
+            return cached
+        try:
+            st = os.stat(file_path)
+        except (OSError, TypeError, ValueError):
+            return None
+        created = getattr(st, "st_birthtime", None)
+        if not created:
+            # On Windows, st_ctime is the creation time.
+            created = st.st_ctime
+        record = (int(st.st_size), float(st.st_mtime), float(created))
+        with self._file_stat_lock:
+            self._file_stat_cache[file_path] = record
+        return record
+
+    def stats_are_cached(self, file_groups: Dict[str, List[str]]) -> bool:
+        """True when every path already has a cached size and mtime."""
+        with self._file_stat_lock:
+            cache = self._file_stat_cache
+            for files in file_groups.values():
+                for file_path in files:
+                    if file_path not in cache:
+                        return False
+        return True
+
+    def dimensions_are_cached(self, paths: List[str]) -> bool:
+        """True when pixel sizes for these paths are already known."""
+        with self._file_stat_lock:
+            for file_path in paths:
+                stat_record = self._file_stat_cache.get(file_path)
+                cached = self._image_dimension_cache.get(file_path)
+                if stat_record is None or cached is None or cached[0] != stat_record[1]:
+                    return False
+        return True
+
+    def forget_file_stats(self, paths: List[str]) -> None:
+        """Drop cached size and dimensions for files that were removed."""
+        with self._file_stat_lock:
+            for file_path in paths:
+                self._file_stat_cache.pop(file_path, None)
+                self._image_dimension_cache.pop(file_path, None)
+
     def _calculate_single_hash(self, img: Image.Image) -> Optional[str]:
         """
         Calculate single perceptual hash using phash (perceptual hash) algorithm.
@@ -1058,10 +1244,11 @@ class ScanEngine:
             # Optimization: Use BILINEAR instead of LANCZOS for faster resizing (2-3x faster, negligible accuracy impact for hash)
             try:
                 w, h = img.size
-                if w > 256 or h > 256:
-                    # Resize to 256x256 max (maintain aspect ratio)
+                edge = self.hash_image_size
+                if w > edge or h > edge:
+                    # Resize to the hash edge (maintain aspect ratio)
                     # BILINEAR is faster than LANCZOS and sufficient for hash calculation
-                    img.thumbnail((256, 256), Image.Resampling.BILINEAR)
+                    img.thumbnail((edge, edge), Image.Resampling.BILINEAR)
             except Exception as resize_error:
                 # If resize fails, continue with original image
                 logger.debug(f"DEBUG: Image resize failed in single hash, using original: {resize_error}")
@@ -1117,10 +1304,11 @@ class ScanEngine:
             # Optimization: Use BILINEAR instead of LANCZOS for faster resizing (2-3x faster, negligible accuracy impact)
             try:
                 w, h = img.size
-                if w > 256 or h > 256:
-                    # Resize to 256x256 max (maintain aspect ratio)
+                edge = self.hash_image_size
+                if w > edge or h > edge:
+                    # Resize to the hash edge (maintain aspect ratio)
                     # BILINEAR is faster than LANCZOS and sufficient for hash calculation
-                    img.thumbnail((256, 256), Image.Resampling.BILINEAR)
+                    img.thumbnail((edge, edge), Image.Resampling.BILINEAR)
             except Exception as resize_error:
                 # If resize fails, continue with original image
                 logger.debug(f"DEBUG: Image resize failed in multi hash, using original: {resize_error}")
@@ -1311,9 +1499,13 @@ class ScanEngine:
             # Image cannot be identified or is corrupted - this is expected for some files
             return None
     
-    def calculate_file_hash(self, file_path: str) -> Optional[str]:
-        """Calculate file hash (multi-algorithm pHash for images/videos if enabled, else MD5)."""
+    def calculate_file_hash(self, file_path: str, multi: Optional[bool] = None) -> Optional[str]:
+        """Calculate file hash (multi-algorithm pHash for images/videos if enabled, else MD5).
+
+        ``multi`` overrides the scan's algorithm choice for this one call.
+        """
         try:
+            use_multi_hash = self.use_multi_hash if multi is None else multi
             if self.use_imagehash and IMAGEHASH_AVAILABLE:
                 file_ext = os.path.splitext(file_path)[1].lower()
                 common_image_extensions = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.tif', '.webp'}
@@ -1334,7 +1526,7 @@ class ScanEngine:
                         size = 0
                         mtime_ns = 0
                     
-                    algo = "multi_hash" if self.use_multi_hash else "single_hash"  # Algorithm name based on mode
+                    algo = "multi_hash" if use_multi_hash else "single_hash"  # Algorithm name based on mode
                     cached_phash = None  # For reusing phash from single-hash cache in multi-hash mode
                     
                     if st is not None:
@@ -1355,7 +1547,7 @@ class ScanEngine:
                             return f"img_{cached}"
                         
                         # If multi-hash mode and no multi-hash cache, try to reuse phash from single-hash cache
-                        if self.use_multi_hash:
+                        if use_multi_hash:
                             cached_single = self._phash_cache_get(file_path, size, mtime_ns, "single_hash")
                             if cached_single:
                                 # Reuse the phash from single-hash cache (both use 256x256 now)
@@ -1373,7 +1565,7 @@ class ScanEngine:
                             except Exception:
                                 pass
                             # Debug: Log cache miss for multi_hash to help diagnose
-                            if self.use_multi_hash and self._phash_cache_misses % 100 == 0:
+                            if use_multi_hash and self._phash_cache_misses % 100 == 0:
                                 logger.debug(f"DEBUG: Cache miss for multi_hash: {os.path.basename(file_path)} (algo={algo}, size={size}, mtime_ns={mtime_ns})")
                     
                     try:
@@ -1446,25 +1638,9 @@ class ScanEngine:
                                         img = None
                                 
                                 if img is not None:
-                                    # Optimization: For large images, use thumbnail loading for faster processing
-                                    # This is especially beneficial for multi-hash calculation
-                                    if self.use_multi_hash:
-                                        # Get image size without fully loading (fast operation)
-                                        w, h = img.size
-                                        max_dimension = self.hash_image_size  # Use configurable size (default: 256, can be 512 for better accuracy)
-                                        if w > max_dimension or h > max_dimension:
-                                            # For large images: thumbnail is MUCH faster than processing full size
-                                            # Optimization: Use BILINEAR instead of LANCZOS for faster resizing
-                                            # BILINEAR is 2-3x faster with negligible accuracy impact for hash calculation
-                                            # The thumbnail operation is in-place and memory-efficient
-                                            img.thumbnail((max_dimension, max_dimension), Image.Resampling.BILINEAR)
-                                            # Note: thumbnail() is optimized and only loads what's needed for the final size
-                                        else:
-                                            # Small image: no resizing needed, just load normally
-                                            img.load()
-                                    else:
-                                        # Single hash mode - load normally (no resizing needed for single hash)
-                                        img.load()
+                                    # One decode shared by every hash. Pillow's thumbnail
+                                    # reads a reduced JPEG instead of the full frame.
+                                    self._downsample_for_hash(img)
                             except Exception as img_open_error:
                                 # If loading fails, try opening without load() call
                                 # Some truncated images can still be processed
@@ -1472,21 +1648,18 @@ class ScanEngine:
                                     img = Image.open(file_path)
                                     # Verify image is valid
                                     _ = img.size
-                                    # Apply thumbnail optimization if multi-hash
-                                    if self.use_multi_hash:
-                                        w, h = img.size
-                                        max_dimension = self.hash_image_size  # Use configurable size
-                                        if w > max_dimension or h > max_dimension:
-                                            # Optimization: Use BILINEAR for faster resizing
-                                            img.thumbnail((max_dimension, max_dimension), Image.Resampling.BILINEAR)
+                                    self._downsample_for_hash(img)
                                 except Exception:
                                     # Image cannot be opened or identified - this is expected for corrupted files
                                     # Silently fall back to MD5 without logging (reduces noise)
                                     img = None
                         
                         if img is not None:
+                            # RAW frames skip the JPEG path above, so limit them here too.
+                            # A second call is a no-op once the image is already within the edge.
+                            self._downsample_for_hash(img)
                             # Use single or multi-hash algorithm based on setting
-                            if self.use_multi_hash:
+                            if use_multi_hash:
                                 # Pass cached phash to reuse from single-hash mode
                                 img_hash = self._calculate_multi_hash(img, cached_phash=cached_phash)
                             else:
@@ -1519,16 +1692,14 @@ class ScanEngine:
             return None
 
     def calculate_phash_only(self, file_path: str) -> Optional[str]:
-        """Compute phash (single_hash algo) for tier-1 duplicate screening."""
-        saved_multi = self.use_multi_hash
-        try:
-            self.use_multi_hash = False
-            result = self.calculate_file_hash(file_path)
-            if result and result.startswith('img_'):
-                return result[4:]
-            return None
-        finally:
-            self.use_multi_hash = saved_multi
+        """Compute phash (single_hash algo) for tier-1 duplicate screening.
+
+        Runs on many threads, so it must not touch self.use_multi_hash. Toggling that
+        flag here left it off for the rest of the scan and cached one-hash values as
+        four-hash ones.
+        """
+        result = self.calculate_file_hash(file_path, multi=False)
+        return result[4:] if result and result.startswith('img_') else None
 
     def _find_phash_candidate_files(
         self,
@@ -1562,7 +1733,7 @@ class ScanEngine:
                 force=force,
             )
 
-        report_tier(0.0, f"pHash pre-screen 0/{total:,}", force=True)
+        report_tier(0.0, f"Fingerprinting photos 0/{total:,}", force=True)
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             file_iter = iter(image_files)
@@ -1615,7 +1786,7 @@ class ScanEngine:
                         phase_progress = phash_progress_end * (processed / total if total > 0 else 0.0)
                         report_tier(
                             phase_progress,
-                            f"pHash pre-screen {processed:,}/{total:,}",
+                            f"Fingerprinting photos {processed:,}/{total:,}",
                         )
                         last_update_time = current_time
 
@@ -1628,115 +1799,30 @@ class ScanEngine:
             if len(files) > 1:
                 candidates.update(files)
 
-        unique_phashes = [ph for ph, files in phash_to_files.items() if len(files) == 1]
-        if len(unique_phashes) > 1:
-            report_tier(
-                phash_progress_end,
-                f"pHash done for {total:,} images — building similarity index ({len(unique_phashes):,} unique)...",
-                force=True,
-            )
-
-            uf = UnionFind()
-            phash_objs: Dict[str, object] = {}
-            threshold = self.hamming_threshold * 2
-            num_bands = 8
-            bits_per_band = 8
-            max_bucket_pair_items = 256
-            large_bucket_window = 64
-            lsh_build_start = phash_progress_end
-            lsh_build_end = 0.93
-            last_update_time = time.time()
-            lsh_buckets: Dict = defaultdict(list)
-
-            for idx, ph in enumerate(unique_phashes, 1):
-                if self.scan_cancelled:
-                    return set(image_files)
-                uf.find(ph)
-                obj = None
-                try:
-                    obj = imagehash.hex_to_hash(ph)
-                    phash_objs[ph] = obj
-                except Exception:
-                    phash_objs[ph] = None
-                if obj is not None:
-                    try:
-                        hash_bits = obj.hash.flatten()
-                        for band_idx in range(num_bands):
-                            start_bit = (band_idx * bits_per_band) % 64
-                            sampled_bits = [
-                                int(hash_bits[(start_bit + i * 7) % 64]) for i in range(bits_per_band)
-                            ]
-                            bucket_key = (band_idx, int(''.join(map(str, sampled_bits)), 2))
-                            lsh_buckets[bucket_key].append((ph, obj))
-                    except Exception:
-                        pass
-                now = time.time()
-                if idx == len(unique_phashes) or idx % 5000 == 0 or (now - last_update_time) >= 0.5:
-                    last_update_time = now
-                    progress = lsh_build_start + (lsh_build_end - lsh_build_start) * (
-                        idx / len(unique_phashes)
-                    )
-                    report_tier(
-                        progress,
-                        f"pHash similarity index {idx:,}/{len(unique_phashes):,}...",
-                    )
-
-            def iter_phash_bucket_pairs(bucket_items):
-                yield from iter_capped_pairs(
-                    bucket_items,
-                    max_pair_items=max_bucket_pair_items,
-                    window=large_bucket_window,
-                )
-
-            active_buckets = [items for items in lsh_buckets.values() if len(items) >= 2]
-            total_active_buckets = len(active_buckets)
-            buckets_done = 0
-            lsh_compare_start = 0.94
-            last_update_time = time.time()
-
-            if total_active_buckets > 0:
-                report_tier(
-                    lsh_compare_start,
-                    f"Comparing {total_active_buckets:,} phash buckets for near-duplicates...",
-                    force=True,
-                )
-
-            for bucket_items in active_buckets:
-                if self.scan_cancelled:
-                    return set(image_files)
-                for (ph1, obj1), (ph2, obj2) in iter_phash_bucket_pairs(bucket_items):
-                    if ph1 == ph2:
-                        continue
-                    try:
-                        if obj1 - obj2 <= threshold:
-                            uf.union(ph1, ph2)
-                    except Exception:
-                        pass
-                buckets_done += 1
-                now = time.time()
-                if (
-                    buckets_done == total_active_buckets
-                    or buckets_done % 500 == 0
-                    or (now - last_update_time) >= 0.5
-                ):
-                    last_update_time = now
-                    progress = lsh_compare_start + 0.06 * (
-                        buckets_done / total_active_buckets
-                    )
-                    report_tier(
-                        progress,
-                        f"Comparing phash buckets {buckets_done:,}/{total_active_buckets:,}...",
-                    )
-
-            for _root, ph_list in uf.groups().items():
-                if len(ph_list) >= 2:
-                    for ph in ph_list:
-                        candidates.update(phash_to_files[ph])
+        # Include hashes that already have several files: a lone photo can still be a
+        # near-duplicate of a pair that shares one hash.
+        report_tier(
+            phash_progress_end,
+            f"Comparing {len(phash_to_files):,} photo fingerprints...",
+            force=True,
+        )
+        values = {ph: hash_to_int(ph) for ph in phash_to_files}
+        for ph, value in values.items():
+            if value is None:
+                candidates.update(phash_to_files[ph])
+        values = {ph: value for ph, value in values.items() if value is not None}
+        for index, (first, second) in enumerate(
+            candidate_hash_pairs(values, self.hamming_threshold * 2, lambda: self.scan_cancelled)
+        ):
+            if index % 1000 == 0 and self.scan_cancelled:
+                return set(image_files)
+            candidates.update(phash_to_files[first])
+            candidates.update(phash_to_files[second])
 
         skipped = total - len(candidates)
         report_tier(
             1.0,
-            f"pHash pre-screen complete: {len(candidates):,} candidates, {skipped:,} skipped",
+            f"Found {len(candidates):,} photos with a possible match",
             force=True,
         )
         logger.debug(
@@ -2250,7 +2336,7 @@ class ScanEngine:
                         phase_progress = processed / total if total > 0 else 0.0
                         # Pass phase progress (0.0-1.0) instead of overall progress
                         self.progress_callback(phase_progress)
-                        self.status_callback(f"{phase_num}/{total_phases} Scanning: Pre-filtering (Partial Hash) {processed:,}/{total:,}")
+                        self.status_callback(f"{phase_num}/{total_phases} Scanning: Checking file contents {processed:,}/{total:,}")
                         last_update_time = current_time
                         last_ui = processed
                     
@@ -2307,10 +2393,10 @@ class ScanEngine:
         agreements = 0
         threshold = self.hamming_threshold
         for hash_a, hash_b in zip(objs1, objs2):
-            if not hash_a or not hash_b:
+            if hash_a is None or hash_b is None:
                 continue
             try:
-                if (hash_a - hash_b) <= threshold:
+                if hamming(hash_a, hash_b) <= threshold:
                     agreements += 1
             except Exception:
                 continue
@@ -2337,44 +2423,32 @@ class ScanEngine:
         parsed_image_objs: Dict,
         skip_orb_verification: bool,
     ) -> Tuple[Dict[str, List[str]], Set[str]]:
-        """Cluster agreed pairs, then drop members that are not similar to the representative."""
+        """Cluster agreed pairs. Every member has to match its group's reference."""
         hash_uf = UnionFind()
-        direct_pairs = set()
+        links: Dict[str, Set[str]] = defaultdict(set)
         for hash1, hash2 in similarity_pairs:
-            hash_uf.find(hash1)
-            hash_uf.find(hash2)
             hash_uf.union(hash1, hash2)
-            direct_pairs.add((hash1, hash2))
-            direct_pairs.add((hash2, hash1))
+            links[hash1].add(hash2)
+            links[hash2].add(hash1)
+
+        def linked(reference: str, other: str) -> bool:
+            # The pHash pre-filter allows a different pHash, so check unlinked members too.
+            return other in links[reference] or self._pair_is_similar(
+                reference, other, parsed_image_objs, hash_to_files, skip_orb_verification
+            )
 
         duplicate_groups: Dict[str, List[str]] = {}
         processed: Set[str] = set()
-        seen_groups = set()
-        for _root, group in hash_uf.groups().items():
-            if len(group) < 2:
-                continue
-            group_id = min(group)
-            if group_id in seen_groups:
-                continue
-            seen_groups.add(group_id)
-
-            confirmed_group = [group_id]
-            for hash_val in group:
-                if hash_val == group_id:
-                    continue
-                directly_linked = (group_id, hash_val) in direct_pairs
-                if directly_linked or self._pair_is_similar(
-                    group_id, hash_val, parsed_image_objs, hash_to_files, skip_orb_verification
-                ):
-                    confirmed_group.append(hash_val)
-
-            all_files: List[str] = []
-            for hash_val in confirmed_group:
-                all_files.extend(hash_to_files.get(hash_val, []))
-            unique_files = list(dict.fromkeys(all_files))
-            if len(unique_files) > 1:
-                duplicate_groups[group_id] = unique_files
-                processed.update(confirmed_group)
+        for members in hash_uf.groups().values():
+            # Best-connected hash first: it keeps the most copies together.
+            members.sort(key=lambda item: (-len(links[item]), item))
+            for cluster in star_clusters(members, linked):
+                files = list(dict.fromkeys(
+                    path for hash_val in cluster for path in hash_to_files.get(hash_val, [])
+                ))
+                if len(cluster) > 1 and len(files) > 1:
+                    duplicate_groups[min(cluster)] = files
+                    processed.update(cluster)
         return duplicate_groups, processed
 
     def _group_by_similarity_single_hash(self, hash_groups: Dict[str, List[str]]) -> Dict[str, List[str]]:
@@ -2392,98 +2466,28 @@ class ScanEngine:
             elif len(unique_files) > 1:
                 duplicate_groups[hash_val] = unique_files
 
-        if len(phash_to_files) < 2 and not any(len(v) > 1 for v in phash_to_files.values()):
-            return duplicate_groups
-        if not IMAGEHASH_AVAILABLE:
-            for phash, files in phash_to_files.items():
-                unique_files = list(dict.fromkeys(files))
-                if len(unique_files) > 1:
-                    duplicate_groups[f"img_{phash}"] = unique_files
-            return duplicate_groups
-
-        phash_objs = {}
-        for phash in phash_to_files:
-            try:
-                phash_objs[phash] = imagehash.hex_to_hash(phash)
-            except Exception:
-                phash_objs[phash] = None
-
-        uf = UnionFind()
-        phashes = list(phash_to_files.keys())
-        for phash in phashes:
-            uf.find(phash)
-
+        values = {ph: hash_to_int(ph) for ph in phash_to_files}
+        values = {ph: value for ph, value in values.items() if value is not None}
         threshold = self.hamming_threshold
-        pairs = []
-        if len(phashes) > 120:
-            buckets = defaultdict(list)
-            num_bands = 8
-            bits_per_band = 8
-            for phash in phashes:
-                obj = phash_objs.get(phash)
-                if obj is None:
-                    continue
-                try:
-                    hash_bits = obj.hash.flatten()
-                    for band_idx in range(num_bands):
-                        start_bit = (band_idx * bits_per_band) % 64
-                        sampled_bits = [
-                            int(hash_bits[(start_bit + i * 7) % 64]) for i in range(bits_per_band)
-                        ]
-                        bucket_key = (band_idx, int(''.join(map(str, sampled_bits)), 2))
-                        buckets[bucket_key].append(phash)
-                except Exception:
-                    continue
-            seen_pairs = set()
-            for bucket_items in buckets.values():
-                if len(bucket_items) < 2:
-                    continue
-                for ph1, ph2 in iter_capped_pairs(bucket_items):
-                    pair_key = (ph1, ph2) if ph1 < ph2 else (ph2, ph1)
-                    if pair_key in seen_pairs:
-                        continue
-                    seen_pairs.add(pair_key)
-                    pairs.append(pair_key)
-        else:
-            for i, ph1 in enumerate(phashes):
-                for ph2 in phashes[i + 1:]:
-                    pairs.append((ph1, ph2))
+        uf = UnionFind()
+        degree: Dict[str, int] = defaultdict(int)
+        for ph in phash_to_files:
+            uf.find(ph)
+        for first, second in candidate_hash_pairs(values, threshold, lambda: self.scan_cancelled):
+            uf.union(first, second)
+            degree[first] += 1
+            degree[second] += 1
 
-        for ph1, ph2 in pairs:
-            obj1 = phash_objs.get(ph1)
-            obj2 = phash_objs.get(ph2)
-            if obj1 is None or obj2 is None:
-                continue
-            try:
-                if obj1 - obj2 <= threshold:
-                    uf.union(ph1, ph2)
-            except Exception:
-                continue
-
-        for _root, members in uf.groups().items():
-            representative = min(members)
-            rep_obj = phash_objs.get(representative)
-            confirmed = []
-            for phash in members:
-                if phash == representative:
-                    confirmed.append(phash)
-                    continue
-                other = phash_objs.get(phash)
-                if rep_obj is None or other is None:
-                    continue
-                try:
-                    if rep_obj - other <= threshold:
-                        confirmed.append(phash)
-                except Exception:
-                    continue
-            grouped_files: List[str] = []
-            for phash in confirmed:
-                grouped_files.extend(phash_to_files.get(phash, []))
-            unique_files = list(dict.fromkeys(grouped_files))
-            if len(unique_files) > 1:
-                duplicate_groups[f"img_{representative}"] = unique_files
+        for members in uf.groups().values():
+            members.sort(key=lambda item: (-degree[item], item))
+            for cluster in star_clusters(
+                members, lambda a, b: hamming(values[a], values[b]) <= threshold
+            ):
+                files = list(dict.fromkeys(path for ph in cluster for path in phash_to_files[ph]))
+                if len(files) > 1:
+                    duplicate_groups[f"img_{min(cluster)}"] = files
         return duplicate_groups
-    
+
     def _group_by_similarity_multi_hash(self, hash_groups: Dict[str, List[str]], skip_orb_verification: bool = False) -> Dict[str, List[str]]:
         """
         Group files by multi-algorithm hash similarity using hamming distance.
@@ -2511,20 +2515,6 @@ class ScanEngine:
                         duplicate_groups[hash_val] = unique_files
             return duplicate_groups
         
-        # Hamming Distance Threshold Explanation:
-        #   Hamming distance = number of bits that differ between two hash values
-        #   For 64-bit perceptual hashes (average_hash, phash, dhash, whash):
-        #   - Maximum distance: 64 (completely different images)
-        #   - Distance 0: Identical hashes (exact duplicates)
-        #   - Distance 1-8: Very similar images (likely duplicates)
-        #   - Distance 9-16: Similar images (may be duplicates with modifications)
-        #   - Distance >16: Different images
-        #   
-        #   Threshold of 8 means: "If two hashes differ by 8 bits or less, consider them similar"
-        #   This allows for minor image modifications (resize, compression, slight edits)
-        #   while still detecting duplicates.
-        HAMMING_THRESHOLD = self.hamming_threshold
-        
         # Perceptual multi-hashes go through voting. Everything else (MD5, video
         # composites, single-hash fallbacks) is an exact match only — dropping
         # those keys used to hide document and audio duplicates in image modes.
@@ -2540,258 +2530,160 @@ class ScanEngine:
         if not hash_to_files:
             return exact_plain_groups
         
-        # Build similarity groups with optimizations
-        duplicate_groups = {}
-        processed = set()
-        
-        hash_list = list(hash_to_files.items())
-        total_hashes = len(hash_list)
-        
-        # Optimization: Pre-parse all hashes to avoid repeated parsing
-        parsed_hashes = {}  # hash_string -> (avg, phash, dhash, whash) or None
-        for hash_val, files in hash_list:
-            parsed_hashes[hash_val] = self._parse_multi_hash_parts(hash_val)
-        
-        parsed_image_objs = {}
-        for hash_val, _fl in hash_list:
-            parts = parsed_hashes.get(hash_val)
-            if not parts or len(parts) != 4:
-                parsed_image_objs[hash_val] = None
+        parsed = {
+            hash_val: tuple(hash_to_int(part) for part in self._parse_multi_hash_parts(hash_val))
+            for hash_val in hash_to_files
+        }
+
+        # The perceptual hash picks candidates, then all four algorithms vote.
+        # Hashes that several files already share take part too. Leaving them out
+        # split one photo into a full-size pair and a separate resized pair.
+        phash_values = {key: parts[1] for key, parts in parsed.items() if parts[1] is not None}
+        similarity_pairs = []
+        last_update = time.time()
+        for index, (hash1, hash2) in enumerate(
+            candidate_hash_pairs(phash_values, self.hamming_threshold * 2, lambda: self.scan_cancelled), 1
+        ):
+            if self.scan_cancelled:
+                break
+            if self._pair_is_similar(hash1, hash2, parsed, hash_to_files, skip_orb_verification):
+                similarity_pairs.append((hash1, hash2))
+            if index % 1000 == 0 and time.time() - last_update >= 0.5:
+                last_update = time.time()
+                self.status_callback(f"Comparing similar photos ({index:,} pairs)...")
+
+        duplicate_groups, grouped = self._assemble_similarity_groups(
+            similarity_pairs, hash_to_files, parsed, skip_orb_verification
+        )
+        verify_inline = self.opencv_verification_method and not skip_orb_verification
+        for hash_val, files in hash_to_files.items():
+            if hash_val in grouped or len(files) < 2:
                 continue
-            a, p, d, w = parts
-            try:
-                parsed_image_objs[hash_val] = (
-                    imagehash.hex_to_hash(a) if a else None,
-                    imagehash.hex_to_hash(p) if p else None,
-                    imagehash.hex_to_hash(d) if d else None,
-                    imagehash.hex_to_hash(w) if w else None,
-                )
-            except Exception:
-                parsed_image_objs[hash_val] = None
-        
-        # Optimization: Early exit for exact matches (fast path)
-        # First, handle exact matches (these are definitely duplicates)
-        # Note: Even exact hash matches should be verified with ORB if enabled,
-        # as hash collisions can occur (though rare)
-        exact_match_groups = {}
-        for hash_val, files in hash_list:
-            if hash_val not in processed and len(files) > 1:
-                unique_files = list(dict.fromkeys(files))
-                if len(unique_files) > 1:
-                    # If ORB verification is enabled, verify all files pairwise
-                    # This ensures that files that are similar to each other (but not to the first file) are still grouped together
-                    # Note: ORB verification will be done in a separate phase if skip_orb_verification is True
-                    if self.opencv_verification_method and not skip_orb_verification:
-                        logger.debug(f"DEBUG: Exact hash match found for {len(unique_files)} files, verifying with ORB (pairwise comparison)...")
-                        
-                        orb_uf = UnionFind()
-                        for f in unique_files:
-                            orb_uf.find(f)
-
-                        for file1, file2 in iter_capped_pairs(unique_files):
-                            logger.debug(f"DEBUG: Verifying exact match pair: {os.path.basename(file1)} <-> {os.path.basename(file2)}")
-                            if self._verify_similarity_opencv(hash_val, hash_val, [file1], [file2], method=self.opencv_verification_method):
-                                logger.debug(f"DEBUG: ORB verification passed for pair")
-                                orb_uf.union(file1, file2)
-                            else:
-                                logger.debug(f"DEBUG: ORB verification failed for pair")
-                        
-                        group_count = 0
-                        for _root, group_files in orb_uf.groups().items():
-                            if len(group_files) >= 2:
-                                subgroup_key = f"{hash_val}_subgroup_{group_count}"
-                                exact_match_groups[subgroup_key] = sorted(group_files)
-                                logger.debug(f"DEBUG: Exact match subgroup created with {len(group_files)} verified files: {[os.path.basename(f) for f in group_files]}")
-                                group_count += 1
-                        
-                        if group_count == 0:
-                            logger.debug(f"DEBUG: Exact match group rejected: no pairs passed ORB verification")
-                    else:
-                        # No ORB verification, use all files
-                        exact_match_groups[hash_val] = unique_files
-                    processed.add(hash_val)
-        
-        # Two-phase filtering: Phase 1 - Quick filter using average_hash only
-        # This reduces the candidate set before expensive multi-algorithm comparison
-        remaining_hashes = [(h, f) for h, f in hash_list if h not in processed]
-        
-        if len(remaining_hashes) > 100:
-            # Phase 1: LSH-based similarity search (O(n) average case)
-            logger.debug(f"DEBUG: Building LSH index for {len(remaining_hashes)} hashes...")
-            lsh_buckets = defaultdict(list)
-            num_bands = 8
-            bits_per_band = 8
-            
-            for hash_val, files in remaining_hashes:
-                objs = parsed_image_objs.get(hash_val)
-                if not objs or not objs[1]:
-                    continue
-                try:
-                    avg_hash, phash = objs[0], objs[1]
-                    hash_bits = phash.hash.flatten()
-                    for band_idx in range(num_bands):
-                        start_bit = (band_idx * bits_per_band) % 64
-                        sampled_bits = [int(hash_bits[(start_bit + i * 7) % 64]) for i in range(bits_per_band)]
-                        bucket_key = (band_idx, int(''.join(map(str, sampled_bits)), 2))
-                        lsh_buckets[bucket_key].append((hash_val, files, avg_hash, phash))
-                except Exception:
-                    pass
-            
-            logger.debug(f"DEBUG: LSH created {len(lsh_buckets)} buckets")
-            candidate_pairs = set()
-
-            for bucket_key, bucket_items in lsh_buckets.items():
-                if len(bucket_items) < 2:
-                    continue
-                for (hash1, files1, h_avg1, h_phash1), (hash2, files2, h_avg2, h_phash2) in iter_capped_pairs(
-                    bucket_items, key=lambda item: item[0]
-                ):
-                    if hash1 == hash2:
-                        continue
-                    try:
-                        phash_dist = h_phash1 - h_phash2 if h_phash1 and h_phash2 else 999
-                        if phash_dist <= HAMMING_THRESHOLD * 2:
-                            if hash1 < hash2:
-                                candidate_pairs.add((hash1, hash2))
-                            else:
-                                candidate_pairs.add((hash2, hash1))
-                    except Exception:
-                        pass
-            
-            # Phase 2: Detailed comparison only for candidate pairs
-            # Use parallel processing for detailed comparison
-            def compare_pair_internal(pair):
-                """Compare a pair of hashes using all algorithms."""
-                hash1, hash2 = pair
-                if hash1 in processed or hash2 in processed:
-                    return None
-                if self._pair_is_similar(
-                    hash1, hash2, parsed_image_objs, hash_to_files, skip_orb_verification
-                ):
-                    return (hash1, hash2)
-                return None
-            
-            # Parallel comparison of candidate pairs (priority-ordered, bounded inflight)
-            similarity_pairs = []
-            if candidate_pairs:
-                MAX_CANDIDATE_PAIRS = min(50000, len(candidate_pairs))
-
-                def _pair_priority(pair: Tuple[str, str]) -> int:
-                    hash1, hash2 = pair
-                    objs1 = parsed_image_objs.get(hash1)
-                    objs2 = parsed_image_objs.get(hash2)
-                    if objs1 and objs2 and objs1[1] and objs2[1]:
-                        try:
-                            return objs1[1] - objs2[1]
-                        except Exception:
-                            pass
-                    return 999
-
-                candidate_list = sorted(candidate_pairs, key=_pair_priority)[:MAX_CANDIDATE_PAIRS]
-                logger.debug(
-                    f"DEBUG: Found {len(candidate_pairs)} candidate pairs, processing {len(candidate_list)} (priority-ordered)"
-                )
-                if self.opencv_verification_method:
-                    logger.debug(f"DEBUG: ORB verification enabled, will verify {len(candidate_list)} candidate pairs")
-                
-                total_pairs = len(candidate_list)
-                processed_pairs = [0]
-                last_update_time = [time.time()]
-                pair_workers = min(8, self.max_workers)
-                max_pair_inflight = max(pair_workers * 6, 64)
-                
-                with ThreadPoolExecutor(max_workers=pair_workers) as executor:
-                    pair_iter = iter(candidate_list)
-                    inflight_pairs: Dict = {}
-
-                    def submit_pair() -> bool:
-                        try:
-                            p = next(pair_iter)
-                        except StopIteration:
-                            return False
-                        if self.scan_cancelled:
-                            return False
-                        inflight_pairs[executor.submit(compare_pair_internal, p)] = p
-                        return True
-
-                    for _ in range(min(max_pair_inflight, total_pairs)):
-                        if not submit_pair():
-                            break
-
-                    while inflight_pairs:
-                        if self.scan_cancelled:
-                            try:
-                                executor.shutdown(wait=False, cancel_futures=True)
-                            except Exception:
-                                pass
-                            break
-
-                        done, _pending = wait(
-                            frozenset(inflight_pairs.keys()), timeout=0.25, return_when=FIRST_COMPLETED
-                        )
-                        if not done:
-                            continue
-
-                        for fut in done:
-                            inflight_pairs.pop(fut, None)
-                            try:
-                                result = fut.result()
-                            except Exception:
-                                result = None
-                            processed_pairs[0] += 1
-                            if not skip_orb_verification and (
-                                processed_pairs[0] % 100 == 0 or (time.time() - last_update_time[0]) >= 0.5
-                            ):
-                                if self.opencv_verification_method:
-                                    status_msg = (
-                                        f"Verifying {processed_pairs[0]:,}/{total_pairs:,} pairs "
-                                        f"with {self.opencv_verification_method.upper()}..."
-                                    )
-                                    self.status_callback(status_msg)
-                                    logger.debug(f"DEBUG: {status_msg}")
-                                else:
-                                    status_msg = f"Comparing {processed_pairs[0]:,}/{total_pairs:,} hash pairs..."
-                                    self.status_callback(status_msg)
-                                last_update_time[0] = time.time()
-                            if result:
-                                similarity_pairs.append(result)
-
-                            while len(inflight_pairs) < max_pair_inflight and submit_pair():
-                                pass
-            
-            grouped, newly_processed = self._assemble_similarity_groups(
-                similarity_pairs, hash_to_files, parsed_image_objs, skip_orb_verification
-            )
-            duplicate_groups.update(grouped)
-            processed.update(newly_processed)
-        
-        else:
-            # Small libraries compare every remaining pair. The previous loop stopped
-            # at the first hash already claimed by an earlier seed, so later true
-            # matches in the same list were never examined.
-            similarity_pairs = []
-            for i, (hash1, _files1) in enumerate(remaining_hashes):
-                if hash1 in processed or self.scan_cancelled:
-                    continue
-                for hash2, _files2 in remaining_hashes[i + 1:]:
-                    if hash2 in processed:
-                        continue
-                    if self._pair_is_similar(
-                        hash1, hash2, parsed_image_objs, hash_to_files, skip_orb_verification
-                    ):
-                        similarity_pairs.append((hash1, hash2))
-            grouped, newly_processed = self._assemble_similarity_groups(
-                similarity_pairs, hash_to_files, parsed_image_objs, skip_orb_verification
-            )
-            duplicate_groups.update(grouped)
-            processed.update(newly_processed)
-        
-        # Merge exact match groups with similarity groups
-        duplicate_groups.update(exact_match_groups)
+            if not verify_inline:
+                duplicate_groups[hash_val] = files
+                continue
+            clusters = star_clusters(files, lambda a, b: self._verify_similarity_opencv(
+                hash_val, hash_val, [a], [b], method=self.opencv_verification_method
+            ))
+            for number, cluster in enumerate(clusters):
+                if len(cluster) > 1:
+                    duplicate_groups[f"{hash_val}_subgroup_{number}"] = cluster
         duplicate_groups.update(exact_plain_groups)
-        
         return duplicate_groups
-    
+
+    def _visual_signature(self, file_path: str) -> Optional['np.ndarray']:
+        """64x64 colour miniature used to confirm that two pictures look the same."""
+        record = self.cached_file_stat(file_path)
+        key = (file_path, record[:2] if record else None)
+        with self._visual_cache_lock:
+            if key in self._visual_cache:
+                return self._visual_cache[key]
+        signature = None
+        try:
+            import numpy as np
+            with Image.open(file_path) as image:
+                aspect = image.width / max(1, image.height)
+                image.draft("RGB", (256, 256))
+                if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
+                    image = image.convert("RGBA")
+                    backdrop = Image.new("RGBA", image.size, (128, 128, 128, 255))
+                    image = Image.alpha_composite(backdrop, image)
+                small = image.convert("RGB").resize((64, 64), Image.Resampling.BOX)
+            signature = (aspect, np.asarray(small, dtype=np.uint8))
+        except Exception as error:
+            logger.debug("Could not build a visual signature for %s: %s", file_path, error)
+        with self._visual_cache_lock:
+            if len(self._visual_cache) >= 5000:
+                self._visual_cache.pop(next(iter(self._visual_cache)))
+            self._visual_cache[key] = signature
+        return signature
+
+    def _looks_identical(self, file1: str, file2: str) -> bool:
+        """Compare real colours and layout, which the greyscale 8x8 hashes cannot see.
+
+        Copies that were resized or recompressed stay within about 0.05 in every
+        region. A swapped colour, another page of text, or a different crop does not.
+        """
+        if self.is_raw_image_file(file1) or self.is_raw_image_file(file2):
+            return True  # RAW previews are developed differently from their JPEG.
+        first, second = self._visual_signature(file1), self._visual_signature(file2)
+        if first is None or second is None:
+            return True  # Nothing to compare with, so the hash decision stands.
+        import numpy as np
+        if abs(first[0] - second[0]) > VISUAL_ASPECT_TOLERANCE * max(first[0], second[0]):
+            return False
+        a = first[1].astype(np.float32) / 255.0
+        b = second[1].astype(np.float32) / 255.0
+        regions = np.abs(a - b).mean(axis=2).reshape(8, 8, 8, 8).mean(axis=(1, 3))
+        if float(regions.max()) > VISUAL_REGION_TOLERANCE:
+            return False
+        a, b = a.mean(axis=2), b.mean(axis=2)
+        contrast = float(a.std() * b.std())
+        if min(a.std(), b.std()) < 0.01:
+            return True  # Flat colour: the region check above already decided.
+        correlation = float(((a - a.mean()) * (b - b.mean())).mean()) / contrast
+        return correlation >= VISUAL_MIN_CORRELATION
+
+    def _split_unconfirmed(
+        self,
+        groups: Dict[str, List[str]],
+        matches: Callable[[str, str], bool],
+        workers: int,
+        report: Callable[[int, int], None],
+    ) -> Dict[str, List[str]]:
+        """Keep only files that match their group's reference picture.
+
+        The reference is the largest picture: a thumbnail has too little detail
+        to vouch for full-size copies, and could split them apart.
+        Files that do not match are compared again among themselves, so two real
+        pairs that share one hash end up as two groups. Exact matches on other
+        file types (documents, audio, video) pass through untouched.
+        """
+        def pixels(file_path: str) -> int:
+            width, height = self._get_image_pixel_dimensions(file_path)
+            return int(width or 0) * int(height or 0)
+
+        confirmed: Dict[str, List[str]] = {}
+        pending: List[Tuple[str, List[str]]] = []
+        for group_id, files in groups.items():
+            files = list(dict.fromkeys(files))
+            if group_id.startswith("img_"):
+                pending.append((group_id, sorted(files, key=pixels, reverse=True)))
+            else:
+                confirmed[group_id] = files
+
+        done = 0
+        used_ids = set(groups)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            while pending and not self.scan_cancelled:
+                pairs = [(files[0], other) for _gid, files in pending for other in files[1:]]
+                total = done + len(pairs)
+                results = []
+                for start in range(0, len(pairs), 64):
+                    if self.scan_cancelled:
+                        return confirmed
+                    batch = pairs[start:start + 64]
+                    results.extend(executor.map(lambda pair: matches(*pair), batch))
+                    done += len(batch)
+                    report(done, total)
+                verdicts = iter(results)
+                leftovers = []
+                for group_id, files in pending:
+                    kept, rest = [files[0]], []
+                    for other in files[1:]:
+                        (kept if next(verdicts) else rest).append(other)
+                    if len(kept) > 1:
+                        confirmed[group_id] = kept
+                    if len(rest) > 1:
+                        # An earlier check may have used this name for another group.
+                        split_id = f"{group_id}_split"
+                        while split_id in used_ids:
+                            split_id += "_"
+                        used_ids.add(split_id)
+                        leftovers.append((split_id, rest))
+                pending = leftovers
+        return confirmed
+
     def _load_pil_image_for_embedding(self, file_path: str) -> Optional['Image.Image']:
         """Load an image as a PIL RGB image for embedding computation, covering RAW and
         other formats the standard Image.open() can't handle directly."""
@@ -2839,8 +2731,76 @@ class ScanEngine:
         arr = arr.transpose(2, 0, 1)  # HWC -> CHW
         return np.expand_dims(arr, axis=0)  # add batch dim
 
+    def _embedding_provider_order(self) -> List[str]:
+        """DirectML first on Windows, then CUDA, then CPU."""
+        import onnxruntime as ort
+        available = set(ort.get_available_providers())
+        order = [
+            name for name in (
+                "DmlExecutionProvider",
+                "CUDAExecutionProvider",
+                "CPUExecutionProvider",
+            )
+            if name in available
+        ]
+        if "CPUExecutionProvider" not in order:
+            order.append("CPUExecutionProvider")
+        return order
+
+    def _prepare_cuda_runtime(self) -> None:
+        """Expose pip-installed NVIDIA DLLs so the CUDA provider can load."""
+        if os.name != "nt":
+            return
+        try:
+            import site
+            from pathlib import Path
+            bases = []
+            try:
+                bases.extend(site.getsitepackages())
+            except Exception:
+                pass
+            try:
+                user_site = site.getusersitepackages()
+                if user_site:
+                    bases.append(user_site)
+            except Exception:
+                pass
+            for base in bases:
+                nvidia = Path(base) / "nvidia"
+                if not nvidia.is_dir():
+                    continue
+                for bin_dir in nvidia.glob("*/bin"):
+                    if not bin_dir.is_dir():
+                        continue
+                    try:
+                        os.add_dll_directory(str(bin_dir))
+                    except (AttributeError, OSError):
+                        pass
+                    os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+        except Exception:
+            logger.debug("CUDA runtime discovery failed", exc_info=True)
+
+    def _open_embedding_session(self, model_path: str):
+        import onnxruntime as ort
+        self._prepare_cuda_runtime()
+        options = ort.SessionOptions()
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        errors = []
+        for provider in self._embedding_provider_order():
+            try:
+                session = ort.InferenceSession(
+                    model_path, sess_options=options, providers=[provider]
+                )
+                self._embedding_provider = session.get_providers()[0]
+                logger.info("Copy-detection model is using %s", self._embedding_provider)
+                return session
+            except Exception as exc:
+                errors.append(f"{provider}: {exc}")
+                logger.info("Embedding provider %s is unavailable: %s", provider, exc)
+        raise RuntimeError("; ".join(errors))
+
     def _get_embedding_session(self):
-        """Lazily load the ONNX embedding model. Returns None (sticky) if unavailable."""
+        """Lazily load the ONNX copy-detection model. Returns None (sticky) if unavailable."""
         if self._embedding_session is not None:
             return self._embedding_session
         if self._embedding_session_failed:
@@ -2858,33 +2818,101 @@ class ScanEngine:
             return None
 
         try:
-            import onnxruntime as ort
-            self._embedding_session = ort.InferenceSession(model_path, providers=['CPUExecutionProvider'])
+            self._embedding_session = self._open_embedding_session(model_path)
             return self._embedding_session
         except Exception as e:
             logger.warning(f"Failed to load embedding model: {e}")
             self._embedding_session_failed = True
             return None
 
-    def _compute_embedding(self, file_path: str) -> Optional['np.ndarray']:
-        """Compute (and cache) an L2-normalized embedding vector plus a color-histogram
-        signature for a file. Returns (embedding, color_histogram) or None.
+    def _run_embedding_batch(self, batch):
+        """Run one batch. The published SSCD file is batch size 1."""
+        session = self._get_embedding_session()
+        if session is None:
+            return None
+        input_name = session.get_inputs()[0].name
+        with self._embedding_infer_lock:
+            outputs = session.run(None, {input_name: batch})
+        return outputs[0]
 
-        The color histogram exists to cover a real blind spot: an ImageNet classifier's
-        logits (and, separately, ORB run on grayscale) are largely color-invariant, so a
-        product photo that differs only by color (e.g. blue vs red, same layout) can score
-        a high cosine similarity despite being a clearly different image. Requiring the
-        color histograms to also match closes that gap cheaply.
-        """
+    def _store_embedding(self, file_path: str, pil_img: 'Image.Image', vec):
         import numpy as np
+        vector = np.asarray(vec, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vector))
+        if norm > 0:
+            vector = vector / norm
+        result = (vector, self._compute_color_signature(pil_img))
+        with self._embedding_cache_lock:
+            if len(self._embedding_cache) >= self._embedding_cache_max_size:
+                self._embedding_cache.pop(next(iter(self._embedding_cache)))
+            self._embedding_cache[file_path] = result
+        return result
 
+    def _precompute_embeddings(self, paths: List[str]) -> None:
+        """Score every candidate image before pair checks, on one inference thread."""
+        pending = []
+        with self._embedding_cache_lock:
+            for file_path in dict.fromkeys(paths):
+                if file_path not in self._embedding_cache:
+                    pending.append(file_path)
+        if not pending or self._get_embedding_session() is None:
+            return
+
+        session = self._embedding_session
+        shape = session.get_inputs()[0].shape
+        batch_size = shape[0] if isinstance(shape[0], int) and shape[0] > 0 else 16
+        total = len(pending)
+        import numpy as np
+        for start in range(0, total, batch_size):
+            if self.scan_cancelled:
+                return
+            chunk = pending[start:start + batch_size]
+            tensors = []
+            loaded = []
+            for file_path in chunk:
+                pil_img = self._load_pil_image_for_embedding(file_path)
+                if pil_img is None:
+                    continue
+                tensors.append(self._preprocess_for_embedding(pil_img)[0])
+                loaded.append((file_path, pil_img))
+            if tensors:
+                vectors = self._run_embedding_batch(np.stack(tensors, axis=0))
+                if vectors is None:
+                    for _, pil_img in loaded:
+                        try:
+                            pil_img.close()
+                        except Exception:
+                            pass
+                    return
+                for (file_path, pil_img), vec in zip(loaded, vectors):
+                    try:
+                        self._store_embedding(file_path, pil_img, vec)
+                    finally:
+                        try:
+                            pil_img.close()
+                        except Exception:
+                            pass
+            if self.status_callback:
+                done = min(total, start + len(chunk))
+                device = (self._embedding_provider or "CPU").replace("ExecutionProvider", "")
+                try:
+                    self.status_callback(f"AI check {done:,}/{total:,} on {device}")
+                except Exception:
+                    pass
+
+    def _compute_embedding(self, file_path: str) -> Optional['np.ndarray']:
+        """Compute (and cache) an L2-normalized SSCD descriptor plus a color signature.
+
+        SSCD already separates unrelated images. The color signature still rejects a
+        recolored lookalike that keeps the same layout, which copy-detection training
+        treats as a copy.
+        """
         with self._embedding_cache_lock:
             cached = self._embedding_cache.get(file_path)
         if cached is not None:
             return cached
 
-        session = self._get_embedding_session()
-        if session is None:
+        if self._get_embedding_session() is None:
             return None
 
         pil_img = self._load_pil_image_for_embedding(file_path)
@@ -2892,22 +2920,10 @@ class ScanEngine:
             return None
 
         try:
-            input_tensor = self._preprocess_for_embedding(pil_img)
-            input_name = session.get_inputs()[0].name
-            outputs = session.run(None, {input_name: input_tensor})
-            vec = outputs[0].flatten().astype(np.float32)
-            norm = np.linalg.norm(vec)
-            if norm > 0:
-                vec = vec / norm
-
-            color_signature = self._compute_color_signature(pil_img)
-
-            result = (vec, color_signature)
-            with self._embedding_cache_lock:
-                if len(self._embedding_cache) >= self._embedding_cache_max_size:
-                    self._embedding_cache.pop(next(iter(self._embedding_cache)))
-                self._embedding_cache[file_path] = result
-            return result
+            vectors = self._run_embedding_batch(self._preprocess_for_embedding(pil_img))
+            if vectors is None:
+                return None
+            return self._store_embedding(file_path, pil_img, vectors[0])
         except Exception as e:
             logger.debug(f"DEBUG: Embedding computation failed for {file_path}: {e}")
             return None
@@ -2945,11 +2961,7 @@ class ScanEngine:
         return 1.0 - worst_mad
 
     def _verify_similarity_embedding(self, file1: str, file2: str) -> bool:
-        """Verify similarity using cosine similarity of CNN embeddings, gated by a
-        position-aware color check. Semantic content comparison is far more resistant to
-        coincidental low-level-structure matches (flat backgrounds, shared texture) than
-        perceptual hashing or ORB/SIFT; the color check catches the classifier's own
-        color-invariance blind spot (see _compute_embedding)."""
+        """Confirm a candidate pair with the SSCD descriptor and the color check."""
         import numpy as np
         result1 = self._compute_embedding(file1)
         result2 = self._compute_embedding(file2)
@@ -3311,10 +3323,11 @@ class ScanEngine:
             import cv2
             import numpy as np
             
-            # Check cache first
+            # The frame size depends on the pair, and keypoints are positions in it.
+            cache_key = (file_path, img.shape)
             with self._orb_cache_lock:
-                if file_path in self._orb_cache:
-                    return self._orb_cache[file_path]
+                if cache_key in self._orb_cache:
+                    return self._orb_cache[cache_key]
             
             # Preprocess image to improve feature extraction for low-contrast images
             # Apply CLAHE (Contrast Limited Adaptive Histogram Equalization) to enhance contrast
@@ -3395,7 +3408,7 @@ class ScanEngine:
                         # Remove oldest entry (FIFO eviction)
                         oldest_key = next(iter(self._orb_cache))
                         self._orb_cache.pop(oldest_key, None)
-                    self._orb_cache[file_path] = (kp, des)
+                    self._orb_cache[cache_key] = (kp, des)
                 return (kp, des)
             else:
                 logger.debug(f"DEBUG: ORB descriptor computation: insufficient features ({len(des)} < 10) for {os.path.basename(file_path) if file_path else 'unknown'} (image shape: {img.shape})")
@@ -3423,77 +3436,12 @@ class ScanEngine:
             import cv2
             import numpy as np
             
-            # Get descriptors (from cache if available)
-            if file1 and file2:
-                kp1, des1 = self._get_orb_descriptors(file1, img1)
-                kp2, des2 = self._get_orb_descriptors(file2, img2)
-            else:
-                # Fallback: compute without caching
-                orb = cv2.ORB_create(nfeatures=300, fastThreshold=20)  # Reduced features for speed
-                kp1, des1 = orb.detectAndCompute(img1, None)
-                kp2, des2 = orb.detectAndCompute(img2, None)
-            
-            # Check if images were successfully read and have valid data
-            if img1 is None or img2 is None or (hasattr(img1, 'size') and img1.size == 0) or (hasattr(img2, 'size') and img2.size == 0):
-                logger.debug(f"DEBUG: ORB verification failed: invalid images (img1: {img1.shape if img1 is not None and hasattr(img1, 'shape') else None}, img2: {img2.shape if img2 is not None and hasattr(img2, 'shape') else None})")
-                return False
-            
-            # Check if keypoints and descriptors are valid
-            if kp1 is None or kp2 is None or des1 is None or des2 is None:
-                # Not enough features for ORB matching
-                # Use fallback method: histogram comparison for low-contrast/solid color images
-                img1_info = f"shape={img1.shape}, dtype={img1.dtype}, min={img1.min()}, max={img1.max()}" if img1 is not None and hasattr(img1, 'shape') else "None"
-                img2_info = f"shape={img2.shape}, dtype={img2.dtype}, min={img2.min()}, max={img2.max()}" if img2 is not None and hasattr(img2, 'shape') else "None"
-                logger.debug(f"DEBUG: ORB verification failed: invalid keypoints/descriptors (kp1: {kp1 is not None}, kp2: {kp2 is not None}, des1: {des1 is not None}, des2: {des2 is not None})")
-                if file1 and file2:
-                    logger.debug(f"DEBUG: Files - file1: {os.path.basename(file1)}, file2: {os.path.basename(file2)}")
-                logger.debug(f"DEBUG: Image info - img1: {img1_info}, img2: {img2_info}")
-                
-                # Fallback: Use histogram comparison for images that can't extract ORB features
-                # This helps with low-contrast, solid color, or very similar images
-                try:
-                    hist1 = cv2.calcHist([img1], [0], None, [256], [0, 256])
-                    hist2 = cv2.calcHist([img2], [0], None, [256], [0, 256])
-                    correlation = cv2.compareHist(hist1, hist2, cv2.HISTCMP_CORREL)
-                    # If histograms are very similar (correlation > 0.95), consider them duplicates
-                    if correlation > 0.95:
-                        logger.debug(f"DEBUG: ORB fallback: histogram correlation={correlation:.3f} > 0.95, returning True")
-                        return True
-                    else:
-                        logger.debug(f"DEBUG: ORB fallback: histogram correlation={correlation:.3f} <= 0.95, returning False")
-                        return False
-                except Exception as hist_error:
-                    logger.debug(f"DEBUG: ORB fallback histogram comparison failed: {hist_error}")
-                    # If histogram comparison also fails, default to False (not similar)
-                    return False
-            
-            if len(des1) < 10 or len(des2) < 10:
-                # Not enough features for ORB matching
-                # Use fallback method: histogram comparison for low-contrast/solid color images
-                img1_info = f"shape={img1.shape}, dtype={img1.dtype}, min={img1.min()}, max={img1.max()}" if img1 is not None and hasattr(img1, 'shape') else "None"
-                img2_info = f"shape={img2.shape}, dtype={img2.dtype}, min={img2.min()}, max={img2.max()}" if img2 is not None and hasattr(img2, 'shape') else "None"
-                logger.debug(f"DEBUG: ORB verification failed: insufficient features (des1: {len(des1) if des1 is not None else 0}, des2: {len(des2) if des2 is not None else 0})")
-                if file1 and file2:
-                    logger.debug(f"DEBUG: Files - file1: {os.path.basename(file1)}, file2: {os.path.basename(file2)}")
-                logger.debug(f"DEBUG: Image info - img1: {img1_info}, img2: {img2_info}")
-                
-                # Fallback: Use histogram comparison for images that can't extract ORB features
-                # This helps with low-contrast, solid color, or very similar images
-                try:
-                    hist1 = cv2.calcHist([img1], [0], None, [256], [0, 256])
-                    hist2 = cv2.calcHist([img2], [0], None, [256], [0, 256])
-                    correlation = cv2.compareHist(hist1, hist2, cv2.HISTCMP_CORREL)
-                    # If histograms are very similar (correlation > 0.95), consider them duplicates
-                    if correlation > 0.95:
-                        logger.debug(f"DEBUG: ORB fallback: histogram correlation={correlation:.3f} > 0.95, returning True")
-                        return True
-                    else:
-                        logger.debug(f"DEBUG: ORB fallback: histogram correlation={correlation:.3f} <= 0.95, returning False")
-                        return False
-                except Exception as hist_error:
-                    logger.debug(f"DEBUG: ORB fallback histogram comparison failed: {hist_error}")
-                    # If histogram comparison also fails, default to False (not similar)
-                    return False
+            kp1, des1 = self._get_orb_descriptors(file1, img1)
+            kp2, des2 = self._get_orb_descriptors(file2, img2)
+            if des1 is None or des2 is None or len(des1) < 10 or len(des2) < 10:
+                # Too little texture for features. A histogram ignores position, so
+                # two different plain pictures used to pass. Compare the layout.
+                return bool(file1 and file2) and self._looks_identical(file1, file2)
             
             # Optimized matching: Use BFMatcher with early termination
             # For ORB, BFMatcher with Hamming distance is faster than FLANN for binary descriptors
@@ -3504,16 +3452,21 @@ class ScanEngine:
             good_matches = []
             # Use descriptor count instead of keypoint count (more reliable)
             min_features = min(len(des1), len(des2))
-            required_matches = int(min_features * 0.12)  # Need at least 12% match ratio (reduced from 0.15)
+            required_matches = max(4, math.ceil(min_features * 0.12))
             
             # Early termination: if we can't possibly get enough matches, return early
             if len(matches) < required_matches:
                 return False
             
+            # Both pictures were scaled to the same frame, so a feature of a true copy
+            # sits in the same place. Matches elsewhere are repeated texture.
+            max_shift = 0.06 * max(img1.shape[:2])
             for match_pair in matches:
                 if len(match_pair) == 2:
                     m, n = match_pair
-                    if m.distance < 0.75 * n.distance:  # Ratio threshold
+                    (x1, y1), (x2, y2) = kp1[m.queryIdx].pt, kp2[m.trainIdx].pt
+                    moved = abs(x1 - x2) > max_shift or abs(y1 - y2) > max_shift
+                    if m.distance < 0.75 * n.distance and not moved:
                         good_matches.append(m)
                         # Early termination: if we already have enough matches, stop checking
                         if len(good_matches) >= required_matches:
@@ -3521,9 +3474,7 @@ class ScanEngine:
             
             # Calculate match ratio using descriptor count (more reliable than keypoint count)
             match_ratio = len(good_matches) / min_features
-            
-            # Threshold: at least 12% of features should match for duplicates (reduced from 0.15 to 0.12 to reduce false negatives)
-            result = match_ratio >= 0.12
+            result = len(good_matches) >= required_matches
             # Use descriptor count for display (more reliable than keypoint count)
             kp1_count = len(kp1) if kp1 is not None else len(des1)
             kp2_count = len(kp2) if kp2 is not None else len(des2)
@@ -3532,7 +3483,7 @@ class ScanEngine:
             
         except Exception as e:
             logger.debug(f"DEBUG: ORB verification error: {e}")
-            return True
+            return False
     
     def _verify_sift(self, img1: 'np.ndarray', img2: 'np.ndarray') -> bool:
         """
@@ -3585,7 +3536,7 @@ class ScanEngine:
             
         except Exception as e:
             logger.debug(f"DEBUG: SIFT verification error: {e}")
-            return True
+            return False
     
     def _verify_ssim(self, img1: 'np.ndarray', img2: 'np.ndarray') -> bool:
         """
@@ -3604,7 +3555,7 @@ class ScanEngine:
             
             # Using a simplified SSIM calculation (mean squared error normalized)
             # Full SSIM is more complex but this approximation is faster
-            diff = cv2.absdiff(img1, img2)
+            diff = cv2.absdiff(img1, img2).astype(np.float32)  # uint8 overflows when squared
             mse = np.mean(diff ** 2)
             
             # Normalize MSE to 0-1 scale (assuming 8-bit images, max value 255)
@@ -3619,7 +3570,7 @@ class ScanEngine:
             
         except Exception as e:
             logger.debug(f"DEBUG: SSIM verification error: {e}")
-            return True
+            return False
     
     def verify_group_before_deletion(self, group_files: List[str]) -> bool:
         """
@@ -4022,8 +3973,10 @@ class ScanEngine:
                     except Exception:
                         pass
                     
-                    if subdirs:
-                        scan_tasks = subdirs
+                    # Files directly in this folder were collected above. Keeping the
+                    # folder as a task when it has no subfolders listed each file twice,
+                    # and every file came back as a duplicate of itself.
+                    scan_tasks = subdirs
                 except Exception:
                     scan_tasks = scan_paths
             
@@ -4085,6 +4038,13 @@ class ScanEngine:
                 else:
                     self.status_callback(f"{phase_num}/{total_phases} Scanning: Collected {final_count:,} files")
             
+            # Selected folders can overlap. A file reached twice is still one file.
+            for size, paths in size_groups.items():
+                if len(paths) > 1:
+                    size_groups[size] = list(
+                        {os.path.normcase(os.path.normpath(path)): path for path in paths}.values()
+                    )
+            
             # Phase 2: Filter potential duplicates
             phase_num = 2
             logger.debug(f"DEBUG: Phase 2 - Filtering potential duplicates (total_collected={total_collected[0]})")
@@ -4104,6 +4064,9 @@ class ScanEngine:
                 total_phases=total_phases,
             )
             exact_duplicate_count = sum(len(files) for files in exact_duplicate_groups.values())
+            # One file stands in for each exact group, so renamed or resized copies
+            # elsewhere join that group instead of showing up as a second one.
+            potential_duplicates_by_size.extend(files[0] for files in exact_duplicate_groups.values())
             
             if exact_duplicate_count > 0:
                 logger.debug(f"DEBUG: Pre-filtered {exact_duplicate_count} files as exact duplicates (skipping hash calculation)")
@@ -4152,7 +4115,7 @@ class ScanEngine:
                     phase_num = 2
                     # Reset progress bar to 0% for partial hashing phase
                     self.progress_callback(0.0)
-                    self.status_callback(f"{phase_num}/{total_phases} Scanning: Pre-filtering (Partial Hash) {len(non_image_files):,} files...")
+                    self.status_callback(f"{phase_num}/{total_phases} Scanning: Checking file contents {len(non_image_files):,} files...")
                     partial_groups = self.perform_partial_hashing(non_image_files, phase_num=phase_num, total_phases=total_phases)
                     for files in partial_groups.values():
                         if len(files) > 1:
@@ -4162,7 +4125,7 @@ class ScanEngine:
                 phase_num = 3
                 # Reset progress bar to 0% for partial hashing phase
                 self.progress_callback(0.0)
-                self.status_callback(f"{phase_num}/{total_phases} Scanning: Pre-filtering (Partial Hash) {len(potential_duplicates_by_size):,} files...")
+                self.status_callback(f"{phase_num}/{total_phases} Scanning: Checking file contents {len(potential_duplicates_by_size):,} files...")
                 partial_groups = self.perform_partial_hashing(potential_duplicates_by_size, phase_num=phase_num, total_phases=total_phases)
                 for files in partial_groups.values():
                     if len(files) > 1:
@@ -4214,7 +4177,7 @@ class ScanEngine:
             self._begin_scan_phase(
                 phase_num,
                 total_phases,
-                f"Calculating hash 0/{self.total_files:,}",
+                f"Comparing file 0/{self.total_files:,}",
             )
             hash_groups = defaultdict(list)
             processed = 0
@@ -4315,7 +4278,7 @@ class ScanEngine:
                                 phase_progress = processed / self.total_files if self.total_files > 0 else 0.0
                                 # Pass phase progress (0.0-1.0) instead of overall progress
                                 self.progress_callback(phase_progress)
-                                self.status_callback(f"{phase_num}/{total_phases} Scanning: Calculating hash {processed:,}/{self.total_files:,}")
+                                self.status_callback(f"{phase_num}/{total_phases} Scanning: Comparing file {processed:,}/{self.total_files:,}")
                                 last_update_time[0] = current_time
 
                             while len(inflight) < max_inflight and submit_hash_task():
@@ -4345,364 +4308,48 @@ class ScanEngine:
                         if len(unique_files) > 1:
                             duplicate_groups[hash_val] = unique_files
             
+            if self.use_imagehash:
+                duplicate_groups = self._split_unconfirmed(
+                    duplicate_groups,
+                    self._looks_identical,
+                    self.max_workers,
+                    lambda done, total: self._report_scan_progress(
+                        phase_num, total_phases, done / total,
+                        f"Checking that {done:,}/{total:,} matches really look the same...",
+                    ),
+                )
+            
             # Phase 5 (or 4): ORB Verification (if enabled)
             if self.opencv_verification_method:
                 phase_num = total_phases  # ORB verification is the last phase
                 self.progress_callback(0.0)
                 self.status_callback(f"{phase_num}/{total_phases} Scanning: Verifying duplicates with {self.opencv_verification_method.upper()}...")
                 logger.debug(f"DEBUG: Starting ORB verification phase for {len(duplicate_groups)} groups")
+                if self.opencv_verification_method == "embedding":
+                    embedding_paths = []
+                    for grouped_files in duplicate_groups.values():
+                        for file_path in grouped_files:
+                            if self.is_image_file(file_path):
+                                embedding_paths.append(file_path)
+                    self._precompute_embeddings(embedding_paths)
                 
-                # Pre-filter: Separate files that can skip ORB verification
-                # IMPORTANT: Even if files are pre-filtered as duplicates (same size/name+timestamp),
-                # we still need to verify them against files with different sizes, because:
-                # - File A and B may be pre-filtered as duplicates (same size)
-                # - But file C (different size) might also be a duplicate of A/B
-                # - So we need to verify A-C and B-C even though A-B is pre-filtered
-                
-                # Strategy: Within each hash_val group, separate files into:
-                # - skip_orb_subgroups: Files that can skip ORB verification among themselves (same size/name+timestamp)
-                # - need_orb_files: Files that need ORB verification
-                # Then generate verification pairs:
-                # 1. Within need_orb_files (normal verification)
-                # 2. Between skip_orb_subgroups and need_orb_files (cross-verification)
-                
-                skip_orb_subgroups = {}  # hash_val -> list of subgroups (each subgroup can skip internal ORB)
-                need_orb_files_by_hash = {}  # hash_val -> list of files that need ORB verification
-                
-                for hash_val, files in duplicate_groups.items():
-                    unique_files = list(dict.fromkeys(files))
-                    if len(unique_files) < 2:
-                        continue
-                    
-                    # Check file properties
-                    file_sizes = {}
-                    file_timestamps = {}
-                    file_basenames = {}
-                    
-                    for file_path in unique_files:
-                        if file_path in file_metadata:
-                            size, mtime = file_metadata[file_path]
-                            file_sizes[file_path] = size
-                            file_timestamps[file_path] = mtime
-                            file_basenames[file_path] = os.path.splitext(os.path.basename(file_path))[0].lower()
-                        else:
-                            try:
-                                st = os.stat(file_path)
-                                file_sizes[file_path] = st.st_size
-                                file_timestamps[file_path] = st.st_mtime
-                                file_basenames[file_path] = os.path.splitext(os.path.basename(file_path))[0].lower()
-                            except (OSError, PermissionError):
-                                continue
-                    
-                    # Group files by size
-                    size_groups = defaultdict(list)
-                    for file_path in unique_files:
-                        if file_path in file_sizes:
-                            size_groups[file_sizes[file_path]].append(file_path)
-                    
-                    # Separate files into skip_orb_subgroups and need_orb_files
-                    skip_subgroups = []
-                    need_orb_files = []
-                    
-                    for size, size_files in size_groups.items():
-                        if len(size_files) == 1:
-                            # Single file with this size - needs ORB verification
-                            need_orb_files.extend(size_files)
-                        else:
-                            # Multiple files with same size - check if they also have same name+timestamp
-                            # Group by (basename, timestamp_bucket)
-                            name_timestamp_groups = defaultdict(list)
-                            for file_path in size_files:
-                                if file_path in file_basenames and file_path in file_timestamps:
-                                    basename = file_basenames[file_path]
-                                    timestamp_bucket = int(file_timestamps[file_path])
-                                    name_timestamp_groups[(basename, timestamp_bucket)].append(file_path)
-                            
-                            # Files sharing size+name+timestamp are very likely identical, but that's
-                            # metadata, not content: verify one representative pair before trusting the
-                            # whole subgroup, so a same-metadata-but-different-content file (e.g. a
-                            # sync tool overwriting a file in place) still gets caught.
-                            if len(name_timestamp_groups) == 1:
-                                basename, ts = list(name_timestamp_groups.keys())[0]
-                                representative_ok = self._verify_similarity_opencv(
-                                    hash_val, hash_val, [size_files[0]], [size_files[1]],
-                                    method=self.opencv_verification_method
-                                )
-                                if representative_ok:
-                                    skip_subgroups.append(size_files)
-                                    logger.debug(f"DEBUG: Skipping ORB for subgroup with same size+name+timestamp (representative pair verified): {len(size_files)} files, size={size}, name={basename}, timestamp={ts}")
-                                else:
-                                    logger.debug(f"DEBUG: Representative pair failed verification despite matching size+name+timestamp: size={size}, name={basename}, timestamp={ts}")
-                                    need_orb_files.extend(size_files)
-                            else:
-                                # Files with same size but different name/timestamp - need ORB verification
-                                need_orb_files.extend(size_files)
-                    
-                    if skip_subgroups:
-                        skip_orb_subgroups[hash_val] = skip_subgroups
-                    if need_orb_files:
-                        need_orb_files_by_hash[hash_val] = need_orb_files
-                
-                total_skip_subgroups = sum(len(subs) for subs in skip_orb_subgroups.values())
-                total_need_files = sum(len(files) for files in need_orb_files_by_hash.values())
-                logger.debug(f"DEBUG: Pre-filter results: {total_skip_subgroups} subgroups skip ORB, {len(need_orb_files_by_hash)} hash groups have {total_need_files} files needing ORB")
-                
-                # Collect all file pairs that need verification
-                # OPTIMIZATION: Two-phase verification with delayed Phase 2 generation
-                # Phase 1: Verify first file with all others (generates n-1 pairs)
-                # Phase 2: Only verify pairs among files that didn't match reference (dramatically reduces pairs)
-                # This reduces verification pairs by 50-90% depending on match rate
-                
-                # Step 1: Generate Phase 1 pairs only (reference file vs all others)
-                phase1_pairs = []
-                hash_to_files_map = {}  # Track all files per hash for Phase 2 generation
-                
-                # 1. Phase 1 pairs within need_orb_files
-                for hash_val, files in need_orb_files_by_hash.items():
-                    unique_files = list(dict.fromkeys(files))
-                    if len(unique_files) > 1:
-                        hash_to_files_map[hash_val] = unique_files
-                        if len(unique_files) == 2:
-                            # Only 2 files, verify the pair
-                            phase1_pairs.append((hash_val, unique_files[0], unique_files[1], unique_files, 'phase1'))
-                        else:
-                            # Phase 1: Verify first file (reference) against all others
-                            reference_file = unique_files[0]
-                            for candidate_file in unique_files[1:]:
-                                phase1_pairs.append((hash_val, reference_file, candidate_file, unique_files, 'phase1'))
-                
-                # 2. Cross-verify skip_orb_subgroups with need_orb_files
-                # This ensures files pre-filtered as duplicates are still verified against files with different sizes
-                for hash_val, skip_subgroups in skip_orb_subgroups.items():
-                    need_files = need_orb_files_by_hash.get(hash_val, [])
-                    
-                    if need_files:
-                        # For each skip subgroup, verify representative file against all need_files
-                        for skip_subgroup in skip_subgroups:
-                            # Use first file as representative (all files in subgroup are pre-filtered as duplicates)
-                            skip_representative = skip_subgroup[0]
-                            
-                            for need_file in need_files:
-                                # Create a combined group for this cross-verification
-                                combined_files = skip_subgroup + need_files
-                                phase1_pairs.append((hash_val, skip_representative, need_file, combined_files, 'cross_verify'))
-                                # Track files for potential Phase 2
-                                if hash_val not in hash_to_files_map:
-                                    hash_to_files_map[hash_val] = combined_files
-                                else:
-                                    # Merge files, avoiding duplicates
-                                    existing = set(hash_to_files_map[hash_val])
-                                    existing.update(combined_files)
-                                    hash_to_files_map[hash_val] = list(existing)
-                
-                # Remove duplicate pairs from Phase 1
-                unique_pairs_set = set()
-                unique_phase1_pairs = []
-                for pair in phase1_pairs:
-                    hash_val, file1, file2, all_files, phase = pair
-                    pair_key = tuple(sorted([file1, file2]))
-                    if pair_key not in unique_pairs_set:
-                        unique_pairs_set.add(pair_key)
-                        unique_phase1_pairs.append(pair)
-                
-                phase1_pairs = unique_phase1_pairs
-                logger.debug(f"DEBUG: Phase 1 verification pairs: {len(phase1_pairs)}")
-                
-                if len(phase1_pairs) > 0:
-                    # Use union-find to regroup files based on ORB verification
-                    verified_groups = {}
-                    processed_pairs = 0
-                    last_update_time = time.time()
-                    
-                    # Track which files matched the reference in phase 1
-                    reference_matched = {}  # hash_val -> set of files that matched reference
-                    unmatched_files = {}  # hash_val -> set of files that didn't match reference
-                    
-                    # Use parallel processing for ORB verification to speed up processing
-                    max_orb_workers = min(4, self.max_workers)  # Limit to 4 workers for ORB to avoid memory issues
-                    
-                    def verify_pair_wrapper(pair_data):
-                        """Wrapper function for parallel verification."""
-                        hash_val, file1, file2, all_files, phase = pair_data
-                        # Verify pair
-                        is_match = self._verify_similarity_opencv(hash_val, hash_val, [file1], [file2], method=self.opencv_verification_method)
-                        return (hash_val, file1, file2, all_files, phase, is_match)
-                    
-                    # Process Phase 1 pairs in parallel batches
-                    batch_size = 100  # Process 100 pairs at a time
-                    total_phase1_pairs = len(phase1_pairs)
-                    
-                    for batch_start in range(0, len(phase1_pairs), batch_size):
-                        batch = phase1_pairs[batch_start:batch_start + batch_size]
-                        
-                        # Process batch in parallel
-                        with ThreadPoolExecutor(max_workers=max_orb_workers) as executor:
-                            batch_results = list(executor.map(verify_pair_wrapper, batch))
-                        
-                        # Process results
-                        for hash_val, file1, file2, all_files, phase, is_match in batch_results:
-                            # Initialize group structure for this hash if needed
-                            if hash_val not in verified_groups:
-                                verified_groups[hash_val] = {f: {f} for f in all_files}
-                                reference_matched[hash_val] = set()
-                                unmatched_files[hash_val] = set()
-                            
-                            # Process verification result
-                            if is_match:
-                                # Merge groups for file1 and file2 (union-find)
-                                group1 = verified_groups[hash_val].get(file1, {file1})
-                                group2 = verified_groups[hash_val].get(file2, {file2})
-                                merged_group = group1 | group2
-                                for f in merged_group:
-                                    verified_groups[hash_val][f] = merged_group
-                                
-                                # Track phase 1 matches (when file1 is the reference)
-                                if phase == 'phase1' and len(all_files) > 0 and file1 == all_files[0]:
-                                    reference_matched[hash_val].add(file2)
-                            else:
-                                # Track unmatched files for Phase 2
-                                if phase == 'phase1' and len(all_files) > 0 and file1 == all_files[0]:
-                                    # file2 didn't match reference file1
-                                    unmatched_files[hash_val].add(file2)
-                        
-                        # Update progress after each batch
-                        processed_pairs += len(batch)
-                        if (time.time() - last_update_time) >= 0.5:
-                            progress = processed_pairs / total_phase1_pairs if total_phase1_pairs > 0 else 0.0
-                            self.progress_callback(progress * 0.5)  # Phase 1 is 50% of total verification
-                            self.status_callback(f"{phase_num}/{total_phases} Scanning: Phase 1 verification {processed_pairs:,}/{total_phase1_pairs:,} pairs...")
-                            last_update_time = time.time()
-                    
-                    # Step 2: Generate Phase 2 pairs only for unmatched files
-                    # This dramatically reduces the number of pairs (from O(n²) to O(m²) where m << n)
-                    phase2_pairs = []
-                    
-                    for hash_val, all_files in hash_to_files_map.items():
-                        if hash_val not in unmatched_files or len(unmatched_files[hash_val]) < 2:
-                            continue
-                        
-                        # Get unmatched files that need Phase 2 verification
-                        unmatched_list = list(unmatched_files[hash_val])
-                        
-                        # Only generate pairs among unmatched files
-                        # This catches subgroups that don't connect through the reference file
-                        # Example: If 1-2, 1-3 pass but 1-4, 1-5 fail, we check 4-5
-                        for i, file1 in enumerate(unmatched_list):
-                            for file2 in unmatched_list[i+1:]:
-                                # Check if both files are already in the same group (via union-find)
-                                group1 = verified_groups.get(hash_val, {}).get(file1, {file1})
-                                group2 = verified_groups.get(hash_val, {}).get(file2, {file2})
-                                
-                                # Only verify if they're not already grouped
-                                if group1 != group2:
-                                    phase2_pairs.append((hash_val, file1, file2, all_files, 'phase2'))
-                    
-                    # Remove duplicate Phase 2 pairs
-                    unique_phase2_pairs = []
-                    phase2_pairs_set = set()
-                    for pair in phase2_pairs:
-                        hash_val, file1, file2, all_files, phase = pair
-                        pair_key = tuple(sorted([file1, file2]))
-                        if pair_key not in phase2_pairs_set:
-                            phase2_pairs_set.add(pair_key)
-                            unique_phase2_pairs.append(pair)
-                    
-                    phase2_pairs = unique_phase2_pairs
-                    logger.debug(f"DEBUG: Phase 2 verification pairs: {len(phase2_pairs)} (only for unmatched files)")
-                    
-                    # Process Phase 2 pairs if any
-                    if len(phase2_pairs) > 0:
-                        total_phase2_pairs = len(phase2_pairs)
-                        processed_pairs = 0
-                        
-                        for batch_start in range(0, len(phase2_pairs), batch_size):
-                            batch = phase2_pairs[batch_start:batch_start + batch_size]
-                            
-                            # Process batch in parallel
-                            with ThreadPoolExecutor(max_workers=max_orb_workers) as executor:
-                                batch_results = list(executor.map(verify_pair_wrapper, batch))
-                            
-                            # Process results
-                            for hash_val, file1, file2, all_files, phase, is_match in batch_results:
-                                # Initialize if needed
-                                if hash_val not in verified_groups:
-                                    verified_groups[hash_val] = {f: {f} for f in all_files}
-                                
-                                # Process verification result
-                                if is_match:
-                                    # Merge groups for file1 and file2 (union-find)
-                                    group1 = verified_groups[hash_val].get(file1, {file1})
-                                    group2 = verified_groups[hash_val].get(file2, {file2})
-                                    merged_group = group1 | group2
-                                    for f in merged_group:
-                                        verified_groups[hash_val][f] = merged_group
-                            
-                            # Update progress after each batch
-                            processed_pairs += len(batch)
-                            if (time.time() - last_update_time) >= 0.5:
-                                # Phase 2 is the remaining 50% of total verification
-                                phase2_progress = processed_pairs / total_phase2_pairs if total_phase2_pairs > 0 else 0.0
-                                overall_progress = 0.5 + (phase2_progress * 0.5)
-                                self.progress_callback(overall_progress)
-                                self.status_callback(f"{phase_num}/{total_phases} Scanning: Phase 2 verification {processed_pairs:,}/{total_phase2_pairs:,} pairs...")
-                                last_update_time = time.time()
-                    
-                    total_pairs = len(phase1_pairs) + len(phase2_pairs)
-                    logger.debug(f"DEBUG: Total verification pairs: {total_pairs} (Phase 1: {len(phase1_pairs)}, Phase 2: {len(phase2_pairs)})")
-                    
-                    # Rebuild duplicate_groups from verified groups
-                    new_duplicate_groups = {}
-                    for hash_val, file_to_group in verified_groups.items():
-                        groups = {}
-                        seen_files = set()
-                        for file, group in file_to_group.items():
-                            if file not in seen_files:
-                                group_id = min(group)
-                                if group_id not in groups:
-                                    groups[group_id] = sorted(list(group))
-                                seen_files.update(group)
-                        
-                        # Create groups for all sets with at least 2 files
-                        group_count = 0
-                        for group_id, group_files in groups.items():
-                            if len(group_files) >= 2:
-                                subgroup_key = f"{hash_val}_verified_{group_count}"
-                                new_duplicate_groups[subgroup_key] = group_files
-                                group_count += 1
-                    
-                    # Merge skip_orb_subgroups (trusted duplicates) with verified groups
-                    # Convert skip_orb_subgroups to the format expected by duplicate_groups
-                    skip_orb_groups_flat = {}
-                    for hash_val, subgroups in skip_orb_subgroups.items():
-                        # Each subgroup is a list of files that are pre-filtered as duplicates
-                        for subgroup in subgroups:
-                            if len(subgroup) > 1:
-                                # Use hash_val with a suffix to make it unique
-                                group_key = f"{hash_val}_skip_{len(skip_orb_groups_flat)}"
-                                skip_orb_groups_flat[group_key] = subgroup
-                    
-                    duplicate_groups = new_duplicate_groups
-                    duplicate_groups.update(skip_orb_groups_flat)  # Add groups that skipped ORB
-                    self.progress_callback(1.0)
-                    logger.debug(f"DEBUG: ORB verification completed: {len(new_duplicate_groups)} verified groups + {len(skip_orb_groups_flat)} trusted groups = {len(duplicate_groups)} total groups")
-                else:
-                    # No pairs to verify, but we still have skip_orb_subgroups
-                    # Convert skip_orb_subgroups to the format expected by duplicate_groups
-                    skip_orb_groups_flat = {}
-                    for hash_val, subgroups in skip_orb_subgroups.items():
-                        for subgroup in subgroups:
-                            if len(subgroup) > 1:
-                                group_key = f"{hash_val}_skip_{len(skip_orb_groups_flat)}"
-                                skip_orb_groups_flat[group_key] = subgroup
-                    # duplicate_groups is already initialized earlier in the function
-                    duplicate_groups.update(skip_orb_groups_flat)
-                    self.progress_callback(1.0)
-                    logger.debug(f"DEBUG: ORB verification skipped: {len(skip_orb_groups_flat)} trusted groups (no verification needed)")
+                method = self.opencv_verification_method
+                duplicate_groups = self._split_unconfirmed(
+                    duplicate_groups,
+                    lambda a, b: self._verify_similarity_opencv("", "", [a], [b], method=method),
+                    min(4, self.max_workers),
+                    lambda done, total: self._report_scan_progress(
+                        phase_num, total_phases, done / total,
+                        f"Verifying {done:,}/{total:,} pairs with {method.upper()}...",
+                    ),
+                )
+                self.progress_callback(1.0)
             
-            # Merge pre-filtered exact duplicates (by size/name+timestamp) into final results
-            if exact_duplicate_groups:
-                duplicate_groups.update(exact_duplicate_groups)
-                logger.debug(f"DEBUG: Added {len(exact_duplicate_groups)} pre-filtered exact duplicate groups to results")
+            if self.scan_cancelled:
+                return
+            
+            # Each exact group rejoins through the file that stood in for it.
+            duplicate_groups = merge_overlapping_groups(duplicate_groups, exact_duplicate_groups)
             
             # Merge RAW/JPEG pairs based on timestamp correlation
             if self.use_imagehash:
@@ -4784,13 +4431,13 @@ class ScanEngine:
             mtimes = []
             
             for fp in files:
-                try:
-                    stat = os.stat(fp)
-                    total_size += stat.st_size
-                    mtimes.append(stat.st_mtime)
-                    file_names.append(os.path.basename(fp).lower())
-                except Exception:
-                    pass
+                stat_record = self.cached_file_stat(fp)
+                if stat_record is None:
+                    continue
+                size_bytes, mtime = stat_record[0], stat_record[1]
+                total_size += size_bytes
+                mtimes.append(mtime)
+                file_names.append(os.path.basename(fp).lower())
             
             type_key = ""
             if group_by_type and files:
@@ -4830,6 +4477,63 @@ class ScanEngine:
         sorted_items = sorted(file_groups.items(), key=get_sort_key)
         return dict(sorted_items)
     
+    def _copy_name_rank(self, file_path: str) -> int:
+        """1 for a Windows or camera copy name, so the original name wins a tie."""
+        stem = os.path.splitext(os.path.basename(file_path))[0].strip().casefold()
+        for suffix in (" - copy", " - 複製", " - 副本", " copy", " 複製", " 副本"):
+            if stem.endswith(suffix):
+                return 1
+        for closer, opener in ((")", "("), ("）", "（")):
+            if not stem.endswith(closer):
+                continue
+            start = stem.rfind(opener)
+            if start >= 0 and stem[start + 1:-1].isdigit():
+                return 1
+        return 0
+
+    def _choose_keep_path(self, files: List[str], mode: str) -> str:
+        """Pick one file even when the date, size, and resolution all match."""
+        usable = [fp for fp in files if isinstance(fp, str) and fp]
+        if not usable:
+            return files[0]
+
+        def rank(item: Tuple[int, str]):
+            index, fp = item
+            try:
+                record = self.cached_file_stat(fp)
+                size = mtime = created = 0.0
+                if record is not None:
+                    size = float(record[0])
+                    mtime = float(record[1])
+                    created = float(record[2]) if len(record) > 2 else mtime
+                name = os.path.basename(fp).casefold()
+                # Copy names lose a tie. Then a shorter path, then the name.
+                penalty = self._copy_name_rank(fp)
+                path_key = (len(fp), fp.casefold())
+                if mode == "newest":
+                    return (-mtime, -created, -size, penalty, path_key, name, index)
+                if mode == "oldest":
+                    return (mtime, created, -size, penalty, path_key, name, index)
+                if mode == "keep_smallest":
+                    return (size, mtime, created, penalty, path_key, name, index)
+                width = height = 0
+                if self.is_image_file(fp):
+                    width, height = self._get_image_pixel_dimensions(fp)
+                    width = int(width or 0)
+                    height = int(height or 0)
+                return (-(width * height), -width, -height, -size, -mtime, penalty, path_key, name, index)
+            except Exception:
+                return (float("inf"), index)
+
+        return min(enumerate(usable), key=rank)[1]
+
+    def _mark_other_files(self, decisions: Dict[str, bool], files: List[str], keep_path: str) -> None:
+        """Mark every file except the keeper. Tied groups still mark the copies."""
+        if keep_path not in files and files:
+            keep_path = files[0]
+        for fp in files:
+            decisions[fp] = fp != keep_path
+
     def compute_quick_select_decisions(
         self,
         file_groups: Dict[str, List[str]],
@@ -4851,122 +4555,24 @@ class ScanEngine:
         else:
             items = current_page_groups
         
-        if mode == 'newest':
-            for hash_val, files in items:
+        if mode in ("newest", "oldest", "keep_smallest", "best_res"):
+            # Same modified date and same size used to look like "nothing chosen".
+            # One file is always kept; the other copies are marked.
+            for _hash_val, files in items:
                 if len(files) < 2:
                     continue
-                file_details = []
-                for fp in files:
-                    try:
-                        stat = os.stat(fp)
-                        file_details.append({
-                            'path': fp,
-                            'mtime': stat.st_mtime,
-                        })
-                    except Exception:
-                        pass
-                if not file_details:
-                    continue
-                keep_path = max(file_details, key=lambda x: x['mtime'])['path']
-                keep_mtime = next(f['mtime'] for f in file_details if f['path'] == keep_path)
-                candidates = [f['path'] for f in file_details if f['mtime'] == keep_mtime]
-                if len(candidates) > 1:
-                    keep_path = sorted(candidates, key=lambda p: (len(p), p))[0]
-                if keep_path not in files:
-                    keep_path = files[0]
-                for fp in files:
-                    decisions[fp] = (fp != keep_path)
-        
-        elif mode == 'oldest':
-            for hash_val, files in items:
-                if len(files) < 2:
-                    continue
-                file_details = []
-                for fp in files:
-                    try:
-                        stat = os.stat(fp)
-                        file_details.append({
-                            'path': fp,
-                            'mtime': stat.st_mtime,
-                        })
-                    except Exception:
-                        pass
-                if not file_details:
-                    continue
-                keep_path = min(file_details, key=lambda x: x['mtime'])['path']
-                keep_mtime = next(f['mtime'] for f in file_details if f['path'] == keep_path)
-                candidates = [f['path'] for f in file_details if f['mtime'] == keep_mtime]
-                if len(candidates) > 1:
-                    keep_path = sorted(candidates, key=lambda p: (len(p), p))[0]
-                if keep_path not in files:
-                    keep_path = files[0]
-                for fp in files:
-                    decisions[fp] = (fp != keep_path)
-        
-        elif mode == 'best_res':
-            # Keep highest resolution (W*H); exact same dimensions tie on largest file size.
-            for hash_val, files in items:
-                if len(files) < 2:
-                    continue
-                img_files = [fp for fp in files if self.is_image_file(fp)]
-                if len(img_files) < 2:
-                    if len(img_files) == 1:
-                        self._apply_image_group_keep_decisions(
-                            decisions, files, img_files, img_files[0]
-                        )
-                    continue
-                details = self._build_image_quick_select_details(img_files)
-                if not details:
-                    continue
+                try:
+                    pool = list(files)
+                    if mode == "best_res":
+                        img_files = [fp for fp in files if self.is_image_file(fp)]
+                        if img_files:
+                            pool = img_files
+                    keep_path = self._choose_keep_path(pool, mode)
+                    self._mark_other_files(decisions, files, keep_path)
+                except Exception:
+                    logger.warning("Keep rule failed for a group; marking every copy except the first", exc_info=True)
+                    self._mark_other_files(decisions, list(files), list(files)[0])
 
-                best_dims = max(details, key=lambda d: (d["resolution"], d["width"], d["height"]))
-                highest_res_images = [
-                    d for d in details
-                    if d["resolution"] == best_dims["resolution"]
-                    and d["width"] == best_dims["width"]
-                    and d["height"] == best_dims["height"]
-                ]
-                if not highest_res_images:
-                    highest_res_images = details
-
-                keep = max(
-                    highest_res_images,
-                    key=lambda d: (d["size"], -d["mtime"], -len(d["path"]), d["path"])
-                )["path"]
-                self._apply_image_group_keep_decisions(decisions, files, img_files, keep)
-        
-        elif mode == 'keep_smallest':
-            # Keep highest resolution; exact same dimensions tie on smallest file size.
-            for hash_val, files in items:
-                if len(files) < 2:
-                    continue
-                img_files = [fp for fp in files if self.is_image_file(fp)]
-                if len(img_files) < 2:
-                    if len(img_files) == 1:
-                        self._apply_image_group_keep_decisions(
-                            decisions, files, img_files, img_files[0]
-                        )
-                    continue
-                details = self._build_image_quick_select_details(img_files)
-                if not details:
-                    continue
-
-                best_dims = max(details, key=lambda d: (d["resolution"], d["width"], d["height"]))
-                highest_res_images = [
-                    d for d in details
-                    if d["resolution"] == best_dims["resolution"]
-                    and d["width"] == best_dims["width"]
-                    and d["height"] == best_dims["height"]
-                ]
-                if not highest_res_images:
-                    highest_res_images = details
-
-                keep = min(
-                    highest_res_images,
-                    key=lambda d: (d["size"], d["mtime"], len(d["path"]), d["path"])
-                )["path"]
-                self._apply_image_group_keep_decisions(decisions, files, img_files, keep)
-        
         elif mode == 'keep_raw':
             # Keep RAW file if present, only applicable when RAW and non-RAW files are mixed
             for hash_val, files in items:
@@ -4984,8 +4590,10 @@ class ScanEngine:
                     details = []
                     for fp in raw_files:
                         try:
-                            st = os.stat(fp)
-                            mtime = float(getattr(st, "st_mtime", 0.0) or 0.0)
+                            stat_record = self.cached_file_stat(fp)
+                            if stat_record is None:
+                                continue
+                            mtime = stat_record[1]
                             w, h = self._get_image_pixel_dimensions(fp)
                             maxd = int(max(w, h)) if w and h else 0
                             mind = int(min(w, h)) if w and h else 0
