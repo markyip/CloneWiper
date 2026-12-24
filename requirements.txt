@@ -35,7 +35,5 @@ mutagen>=1.47.0       # For music album art and metadata
 # 
 # Compatibility:
 # - OpenCV 4.11.0+ supports CUDA 12.6
-# - Your system: CUDA 12.6, RTX 4070, Python 3.12.3
-# - Current OpenCV: 4.11.0 (standard build, no CUDA)
 # 
 # After installing CUDA-enabled OpenCV, CloneWiper will auto-detect and enable GPU acceleration
