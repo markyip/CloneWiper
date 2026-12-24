@@ -217,7 +217,7 @@ CloneWiper offers six scan modes for different use cases:
    **Notes:**
    - **Python 3.12+**: The script must **not** exclude `distutils` (PyInstaller 6’s `distutils` hook conflicts with `--exclude-module=distutils`). The provided `build_windows.bat` follows this.
    - **Application icon**: the build bundles `icons\favicon.ico` into an `icons/` folder inside the executable so the taskbar and title bar show the correct icon.
-   - `build_windows.bat` reads its settings from `CloneWiper.spec`, which is not part of this repository. Without that file, use the manual command below.
+   - `build_windows.bat` reads its settings from `CloneWiper.spec`.
    - If your executable is larger than expected (>300MB), create a clean virtual environment with only the dependencies you need before building.
 
    Or manually:
@@ -252,6 +252,7 @@ CloneWiper/
 ├── tests/                  # Automated tests
 ├── launch.bat              # Windows launch script
 ├── build_windows.bat       # Windows PyInstaller build script
+├── CloneWiper.spec         # PyInstaller build settings
 ├── RELEASE_NOTES_v1.1.md   # Release notes for v1.1
 ├── RELEASE_NOTES_v1.2.md   # Release notes for v1.2
 ├── RELEASE_NOTES_v1.3.md   # Release notes for v1.3

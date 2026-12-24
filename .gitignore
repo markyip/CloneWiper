@@ -28,6 +28,7 @@ venv.bak/
 build/
 dist/
 *.spec
+!CloneWiper.spec
 *.manifest
 *.app/
 *.dmg
