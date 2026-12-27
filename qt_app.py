@@ -3117,21 +3117,14 @@ class CloneWiperApp(QMainWindow):
         toggle_container.setFixedHeight(40)
         self._footer_flow.addWidget(toggle_container)
 
-        self.skip_page_btn = QPushButton("Skip page")
-        self.skip_page_btn.setToolTip(
-            "Mark the groups on this page as Not duplicates and show the next ones.\n"
-            "Groups with files marked for deletion stay."
-        )
-        self.skip_page_btn.clicked.connect(self._skip_page)
         self.undo_hide_btn = QPushButton("Undo hide")
         self.undo_hide_btn.setToolTip("Bring back what was hidden last (Ctrl+Z)")
         self.undo_hide_btn.clicked.connect(self._undo_last_hidden_group)
-        for button in (self.skip_page_btn, self.undo_hide_btn):
-            button.setFixedHeight(40)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setStyleSheet(outlined_button_style)
-            self._fit_footer_button(button, button.text())
-            self._footer_flow.addWidget(button)
+        self.undo_hide_btn.setFixedHeight(40)
+        self.undo_hide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.undo_hide_btn.setStyleSheet(outlined_button_style)
+        self._fit_footer_button(self.undo_hide_btn, self.undo_hide_btn.text())
+        self._footer_flow.addWidget(self.undo_hide_btn)
         self.undo_hide_btn.setVisible(False)
         
         # Sort (No Label) - Custom QComboBox with centered text
@@ -4289,20 +4282,6 @@ class CloneWiperApp(QMainWindow):
         """Hide a group the user has checked and wants to keep as-is."""
         if self._hide_groups([group_id]):
             self._show_toast("Hidden. These files will not be shown together again.", undo=True)
-
-    def _skip_page(self):
-        """Mark every undecided group on this page as reviewed, then show what follows."""
-        undecided = [
-            group_id for group_id, files in self._page_group_items
-            if not any(self.selection_state.get(path) for path in files)
-        ]
-        if not undecided:
-            self._show_toast("Every group here has files marked for deletion. Delete or clear them first.")
-            return
-        count = self._hide_groups(undecided)
-        self.scroll_area.verticalScrollBar().setValue(0)
-        word = "group" if count == 1 else "groups"
-        self._show_toast(f"Skipped {count} {word}. They stay hidden on later scans.", undo=True)
 
     def _hide_groups(self, group_ids: List[str]) -> int:
         """Remember groups as not duplicates and take them out of the results."""

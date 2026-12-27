@@ -55,12 +55,16 @@ class ReviewFlowTests(unittest.TestCase):
         self.assertEqual(self.window.groups_layout.count(), 5)
         self.assertTrue(kept.title_label.text().startswith("Group 1 of 7"))
 
-    def test_skipped_page_never_comes_back(self):
+    def test_hidden_groups_never_come_back(self):
         groups = {f"g{index}": _files(index, 3) for index in range(12)}
         self.show(groups)
         first = self.on_page()
         self.window.selection_state[groups[first[0]][0]] = True
-        self.window._skip_page()
+        undecided = [
+            group_id for group_id in first
+            if not any(self.window.selection_state.get(path) for path in groups[group_id])
+        ]
+        self.window._hide_groups(undecided)
         self.spin(0.3)
         self.assertEqual(set(self.on_page()) & set(first), {first[0]})
         self.assertEqual(len(load_reviewed_groups()), 4)
@@ -68,9 +72,9 @@ class ReviewFlowTests(unittest.TestCase):
         self.show({f"new-{key}": files[:2] for key, files in groups.items()})
         self.assertEqual(len(self.window.file_groups), 8)
 
-    def test_undo_restores_a_whole_skipped_page(self):
+    def test_undo_restores_hidden_groups(self):
         self.show({f"g{index}": _files(index) for index in range(12)})
-        self.window._skip_page()
+        self.window._hide_groups(self.on_page())
         self.window._undo_last_hidden_group()
         self.spin(0.3)
         self.assertEqual(len(self.window.file_groups), 12)

@@ -1,5 +1,5 @@
 # CloneWiper
-[![Version](https://img.shields.io/badge/version-1.4.1-blue.svg)](https://github.com/markyip/CloneWiper/releases)
+[![Version](https://img.shields.io/badge/version-1.5-blue.svg)](https://github.com/markyip/CloneWiper/releases)
 [![Python Version](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue?logo=windows)
@@ -54,7 +54,7 @@ CloneWiper is a high-performance, modern duplicate file detection tool built wit
   - **Keep Best**: Keeps the highest resolution image (exact width × height); if multiple match, keeps the largest file size; marks sidecars and non-image files in the group for deletion
   - **Keep Smallest**: Keeps the smallest file
   - **Keep RAW**: Prefers RAW files over JPEG when both exist in the same group
-- **Review Memory**: **Not duplicates** hides one group and **Skip page** hides every undecided group on the page
+- **Review Memory**: **Not duplicates** hides one group
   - Hidden sets stay hidden on later scans, even when some of their files are gone; a set with a new file returns with that file labelled **New**
   - Undo from the message or with Ctrl+Z; Alt+Left / Alt+Right change page
 - **Look-alike Check**: similar-photo matches are confirmed on colour and layout before they are shown
@@ -258,13 +258,14 @@ CloneWiper/
 ├── RELEASE_NOTES_v1.3.md   # Release notes for v1.3
 ├── RELEASE_NOTES_v1.4.md   # Release notes for v1.4
 ├── RELEASE_NOTES_v1.4.1.md # Release notes for v1.4.1
+├── RELEASE_NOTES_v1.5.md   # Release notes for v1.5
 ├── README.md               # This file
 └── LICENSE                 # License file
 ```
 
 ## 📦 Releases
 
-See [RELEASE_NOTES_v1.4.1.md](RELEASE_NOTES_v1.4.1.md) for the latest changes. Older notes live in [RELEASE_NOTES_v1.4.md](RELEASE_NOTES_v1.4.md), [RELEASE_NOTES_v1.3.md](RELEASE_NOTES_v1.3.md), [RELEASE_NOTES_v1.2.md](RELEASE_NOTES_v1.2.md), [RELEASE_NOTES_v1.1.md](RELEASE_NOTES_v1.1.md), and on the [GitHub Releases](https://github.com/markyip/CloneWiper/releases) page.
+See [RELEASE_NOTES_v1.5.md](RELEASE_NOTES_v1.5.md) for the latest changes. Older notes live in [RELEASE_NOTES_v1.4.1.md](RELEASE_NOTES_v1.4.1.md), [RELEASE_NOTES_v1.4.md](RELEASE_NOTES_v1.4.md), [RELEASE_NOTES_v1.3.md](RELEASE_NOTES_v1.3.md), [RELEASE_NOTES_v1.2.md](RELEASE_NOTES_v1.2.md), [RELEASE_NOTES_v1.1.md](RELEASE_NOTES_v1.1.md), and on the [GitHub Releases](https://github.com/markyip/CloneWiper/releases) page.
 
 ##  Development
 
