@@ -39,6 +39,14 @@ class WindowSnapTests(unittest.TestCase):
         self.app.processEvents()
         self.assertFalse(self.window.isMaximized())
 
+    def test_add_folder_button_keeps_its_label_whole(self):
+        button = self.window.add_btn
+        button.setFocus()
+        self.app.processEvents()
+        needed = button.fontMetrics().horizontalAdvance(button.text()) + 36
+        self.assertGreaterEqual(button.width(), needed)
+        self.assertGreaterEqual(button.minimumWidth(), needed)
+
 
 if __name__ == "__main__":
     unittest.main()

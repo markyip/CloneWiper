@@ -922,6 +922,8 @@ def _card_badge_rect(item_rect: QRect) -> QRect:
 
 # Sorting or keep-selection past this many files reads the disk off the UI thread.
 BACKGROUND_FILE_LIMIT = 300
+PAGE_SIZE_OPTIONS = (25, 50, 100, 200)
+DEFAULT_PAGE_SIZE = 100
 
 
 class FileCardDelegate(QStyledItemDelegate):
@@ -2401,7 +2403,7 @@ class CloneWiperApp(QMainWindow):
         self.selection_state: Dict[str, bool] = {}  # path -> should_delete
         self._quick_select_mode: Optional[str] = None
         self.current_page = 0
-        self.groups_per_page = 100
+        self.groups_per_page = DEFAULT_PAGE_SIZE
         
         # Initialize file_groups to track scan state
         self.file_groups = None
@@ -2443,8 +2445,9 @@ class CloneWiperApp(QMainWindow):
         # Page token for stale detection
         self._thumb_page_token = 0.0
         
-        # Settings for remembering last browse path
+        # Settings for remembering last browse path and page size
         self.settings = QSettings("CloneWiper", "CloneWiper")
+        self.groups_per_page = self._load_groups_per_page()
         
         self._setup_ui()
         
@@ -2591,7 +2594,7 @@ class CloneWiperApp(QMainWindow):
                 color: {MD3_COLORS['on_primary_container']};
                 font-size: 13px;
                 font-weight: 600;
-                border: none;
+                border: 2px solid transparent;
                 border-radius: 18px;
                 padding: 0 16px;
             }}
@@ -2604,6 +2607,7 @@ class CloneWiperApp(QMainWindow):
             }}
         """)
         self.add_btn.clicked.connect(self._browse_path)
+        self._fit_add_folder_button()
         
         control_layout.addWidget(path_container)
         
@@ -3348,6 +3352,18 @@ class CloneWiperApp(QMainWindow):
         pager_layout.addWidget(self.next_btn)
         pager.setFixedHeight(40)
         self._footer_flow.addWidget(pager)
+
+        self.page_size_combo = QComboBox()
+        self.page_size_combo.addItems([f"{count} / page" for count in PAGE_SIZE_OPTIONS])
+        self.page_size_combo.setFixedHeight(40)
+        self.page_size_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.page_size_combo.setToolTip("Choose how many duplicate groups appear on each page")
+        self.page_size_combo.setStyleSheet(self.page_combo.styleSheet())
+        self.page_size_combo.setItemDelegate(CenteredComboDelegate(self.page_size_combo))
+        self._sync_page_size_combo()
+        self.page_size_combo.currentIndexChanged.connect(self._on_page_size_changed)
+        self._fit_page_size_combo()
+        self._footer_flow.addWidget(self.page_size_combo)
         
         # Delete button (Material 3 Error Button)
         self.delete_btn = QPushButton("Delete selected")
@@ -3466,6 +3482,7 @@ class CloneWiperApp(QMainWindow):
             self.control_layout.addWidget(self.scan_btn)
             self.scan_btn.setFixedHeight(36)
             self.add_btn.setFixedHeight(36)
+            self._fit_add_folder_button()
             self.hash_mode_combo.setFixedHeight(36)
             self.control_panel.setVisible(True)
             self.setup_card.setVisible(False)
@@ -3480,6 +3497,7 @@ class CloneWiperApp(QMainWindow):
             self.welcome_action_layout.addWidget(self.scan_btn, 0, Qt.AlignmentFlag.AlignLeft)
             self.scan_btn.setFixedHeight(44)
             self.add_btn.setFixedHeight(40)
+            self._fit_add_folder_button()
             self.hash_mode_combo.setFixedHeight(40)
             self.control_panel.setVisible(False)
             self.setup_card.setVisible(True)
@@ -4824,12 +4842,11 @@ class CloneWiperApp(QMainWindow):
         wm_nclbuttondown = 0x00A1
         wm_nclbuttonup = 0x00A2
         if msg.message in (wm_nclbuttondown, wm_nclbuttonup) and msg.wParam == self._win_ht_values["HTMAXBUTTON"]:
+            # Hover reports HTMAXBUTTON so Windows 11 can show Snap Layouts. The click
+            # itself is non-client, so maximize here instead of waiting for the Qt button.
+            # Screen points from these messages are physical pixels; Qt geometry is logical.
             if msg.message == wm_nclbuttonup and hasattr(self, "custom_title_bar"):
-                x = ctypes.c_short(msg.lParam & 0xFFFF).value
-                y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
-                max_button_pos = self.custom_title_bar.max_btn.mapFromGlobal(QPoint(x, y))
-                if self.custom_title_bar.max_btn.rect().contains(max_button_pos):
-                    self.custom_title_bar._toggle_maximize()
+                self.custom_title_bar._toggle_maximize()
             return True, 0
 
         if msg.message == 0x0083 and msg.wParam and self._snap_ready:  # WM_NCCALCSIZE
@@ -5025,6 +5042,56 @@ class CloneWiperApp(QMainWindow):
     def _fit_footer_button(self, button, text: str, pad: int = 28, floor: int = 72):
         """Size a footer button to its label so the words stay whole at any window width."""
         button.setFixedWidth(max(floor, button.fontMetrics().horizontalAdvance(text) + pad))
+
+    def _fit_add_folder_button(self):
+        """Keep Add folder wide enough for its label, padding, and focus ring."""
+        if not hasattr(self, "add_btn"):
+            return
+        self.add_btn.ensurePolished()
+        text_width = self.add_btn.fontMetrics().horizontalAdvance(self.add_btn.text())
+        self.add_btn.setMinimumWidth(text_width + 44)
+
+    def _load_groups_per_page(self) -> int:
+        """Read the saved page size, falling back to the default when it is missing or invalid."""
+        raw = self.settings.value("groups_per_page", DEFAULT_PAGE_SIZE)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = DEFAULT_PAGE_SIZE
+        return value if value in PAGE_SIZE_OPTIONS else DEFAULT_PAGE_SIZE
+
+    def _sync_page_size_combo(self):
+        if not hasattr(self, "page_size_combo"):
+            return
+        try:
+            index = PAGE_SIZE_OPTIONS.index(self.groups_per_page)
+        except ValueError:
+            index = PAGE_SIZE_OPTIONS.index(DEFAULT_PAGE_SIZE)
+        self.page_size_combo.blockSignals(True)
+        self.page_size_combo.setCurrentIndex(index)
+        self.page_size_combo.blockSignals(False)
+
+    def _fit_page_size_combo(self):
+        if not hasattr(self, "page_size_combo"):
+            return
+        widest = max(
+            self.page_size_combo.fontMetrics().horizontalAdvance(self.page_size_combo.itemText(index))
+            for index in range(self.page_size_combo.count())
+        )
+        self.page_size_combo.setFixedWidth(max(118, widest + 48))
+
+    def _on_page_size_changed(self, index: int):
+        """Rebuild the current page around the group the user was already looking at."""
+        if not (0 <= index < len(PAGE_SIZE_OPTIONS)):
+            return
+        size = PAGE_SIZE_OPTIONS[index]
+        if size == self.groups_per_page:
+            return
+        first_group = self.current_page * self.groups_per_page
+        self.groups_per_page = size
+        self.settings.setValue("groups_per_page", size)
+        if self.file_groups:
+            self._render_page(first_group // size)
 
     def _reflow_footer(self):
         """Wrap the footer onto as many rows as the current window width needs."""

@@ -27,6 +27,7 @@ class GroupVirtualizationTests(unittest.TestCase):
         window.resize(1100, 760)
         window.show()
         self.app.processEvents()
+        window.groups_per_page = 100
         window.file_groups = {
             f"g{index}": [rf"C:\__cwtest__\{index}a.jpg", rf"C:\__cwtest__\{index}b.jpg"]
             for index in range(40)
