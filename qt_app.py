@@ -3353,7 +3353,7 @@ class CloneWiperApp(QMainWindow):
         pager.setFixedHeight(40)
         self._footer_flow.addWidget(pager)
 
-        self.page_size_combo = QComboBox()
+        self.page_size_combo = CenteredComboBox()
         self.page_size_combo.addItems([f"{count} / page" for count in PAGE_SIZE_OPTIONS])
         self.page_size_combo.setFixedHeight(40)
         self.page_size_combo.setCursor(Qt.CursorShape.PointingHandCursor)
